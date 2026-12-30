@@ -88,13 +88,12 @@ pub enum RtonTag {
     ObjectBegin = 0x85,
     ArrayBegin = 0x86,
 
-    /// Standard array capacity marker.
+    /// Array capacity marker.
     ///
-    /// Standard arrays may terminate early with [`RtonTag::ArrayEnd`]. Compact
-    /// arrays use this field as an exact element count.
+    /// Both encodings can end before the declared capacity.
     ArrayCapacity = 0xfd,
 
-    /// Standard array end marker.
+    /// Array end marker for both encodings.
     ArrayEnd = 0xfe,
 
     /// Object end marker.
@@ -155,8 +154,8 @@ pub enum RtonTag {
 
     /// Compact array start.
     ///
-    /// Payload: `0xFD`, `u32 count`, `u32[count + 1]` element-offset table,
-    /// then exactly `count` elements.  There is no trailing 0xFE marker.
+    /// A `0xFD` marker and `u32` capacity precede `capacity + 1` offsets.
+    /// The last used slot points past `0xFE`. Unused slots are zero.
     CompactArrayBegin = 0xB9,
 
     /// Compact RTID / RTID-zero.

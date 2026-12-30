@@ -62,7 +62,7 @@ impl FromStr for BinaryBlob {
             .map_err(|_| Error::InvalidBinaryBlob("Invalid length number".into()))?;
 
         // Validate consistency: Hex string length (chars) vs Declared Byte Length
-        if (hex_str.len() as u64) / 2 != declared_len {
+        if !hex_str.len().is_multiple_of(2) || (hex_str.len() as u64) / 2 != declared_len {
             return Err(Error::InvalidBinaryBlob(format!(
                 "Length mismatch: declared {}, but hex string contains {} bytes",
                 declared_len,

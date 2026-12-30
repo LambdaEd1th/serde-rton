@@ -7,7 +7,7 @@
 //!
 //! The crate focuses on binary RTON. For JSON output or input, use standard
 //! Serde formats such as `serde_json` directly with [`Value`] or your own
-//! structs.
+//! structs. Wrap a tree in [`Pvz2`] for client JSON conventions.
 //!
 //! # Reading and writing typed data
 //!
@@ -70,6 +70,8 @@ pub mod binary;
 pub mod crypto;
 pub mod de;
 pub mod error;
+mod frame;
+mod pvz2;
 pub mod rtid;
 pub mod ser;
 pub mod tags;
@@ -78,6 +80,8 @@ pub mod varint;
 
 pub use binary::BinaryBlob;
 pub use error::{Error, Result};
+pub use frame::FileVersion;
+pub use pvz2::Pvz2;
 pub use rtid::Rtid;
 pub use tags::{RtidPayloadTag, RtonTag};
 pub use value::Value;
@@ -85,7 +89,10 @@ pub use varint::{DirectStr, VarInt};
 
 pub use crypto::{decrypt_data, encrypt_data};
 pub use de::{Deserializer, from_bytes, from_reader};
-pub use ser::{Serializer, to_bytes, to_compact_bytes, to_compact_writer, to_writer};
+pub use ser::{
+    Serializer, decode_and_compact, to_bytes, to_compact_bytes, to_compact_writer, to_writer,
+    transcode_to_compact,
+};
 
 #[cfg(test)]
 mod tests {
@@ -861,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_array_uses_offset_table_and_fixed_count() {
+    fn reads_legacy_compact_array_without_end_marker() {
         let mut bytes = compact_file_prefix();
         bytes.push(RtonTag::CompactObjectBegin as u8);
         push_compact_latin1_def(&mut bytes, "arr", false);

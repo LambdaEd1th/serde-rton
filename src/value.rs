@@ -11,7 +11,7 @@
 use crate::binary::BinaryBlob;
 use crate::rtid::Rtid;
 use crate::varint::VarInt;
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -27,8 +27,7 @@ pub enum Value {
     /// Semantic null value.
     ///
     /// In binary RTON this is written as the RTID-null form. In `serde_json`,
-    /// this serializes as `null`, but JSON `null` is not accepted back into
-    /// `Value` by the current deserializer.
+    /// this serializes as `null`. A JSON `null` decodes to `Rtid::Null`.
     Null,
     /// Boolean value.
     Bool(bool),
@@ -196,130 +195,170 @@ impl<'de> Deserialize<'de> for Value {
     where
         D: de::Deserializer<'de>,
     {
-        struct ValueVisitor;
+        if deserializer.is_human_readable() {
+            Input::Generic.deserialize(deserializer)
+        } else {
+            Input::Binary.deserialize(deserializer)
+        }
+    }
+}
 
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = crate::value::Value;
+#[derive(Clone, Copy)]
+pub(crate) enum Input {
+    Binary,
+    Generic,
+    Pvz2,
+}
 
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("any valid RTON value")
-            }
+impl<'de> DeserializeSeed<'de> for Input {
+    type Value = Value;
 
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(Value::Bool(value))
-            }
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        match self {
+            Self::Binary => d.deserialize_newtype_struct(crate::de::TYPED_VALUE, self),
+            Self::Generic | Self::Pvz2 => d.deserialize_any(self),
+        }
+    }
+}
 
-            fn visit_i8<E>(self, value: i8) -> Result<Self::Value, E> {
-                Ok(Value::Int8(value))
-            }
+impl<'de> Visitor<'de> for Input {
+    type Value = crate::value::Value;
 
-            fn visit_u8<E>(self, value: u8) -> Result<Self::Value, E> {
-                Ok(Value::UInt8(value))
-            }
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid RTON value")
+    }
 
-            fn visit_i16<E>(self, value: i16) -> Result<Self::Value, E> {
-                Ok(Value::Int16(value))
-            }
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
 
-            fn visit_u16<E>(self, value: u16) -> Result<Self::Value, E> {
-                Ok(Value::UInt16(value))
-            }
+    fn visit_i8<E>(self, value: i8) -> Result<Self::Value, E> {
+        Ok(Value::Int8(value))
+    }
 
-            fn visit_i32<E>(self, value: i32) -> Result<Self::Value, E> {
-                Ok(Value::Int32(value))
-            }
+    fn visit_u8<E>(self, value: u8) -> Result<Self::Value, E> {
+        Ok(Value::UInt8(value))
+    }
 
-            fn visit_u32<E>(self, value: u32) -> Result<Self::Value, E> {
-                Ok(Value::UInt32(value))
-            }
+    fn visit_i16<E>(self, value: i16) -> Result<Self::Value, E> {
+        Ok(Value::Int16(value))
+    }
 
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(Value::new_int(value))
-            }
+    fn visit_u16<E>(self, value: u16) -> Result<Self::Value, E> {
+        Ok(Value::UInt16(value))
+    }
 
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(Value::new_uint(value))
-            }
+    fn visit_i32<E>(self, value: i32) -> Result<Self::Value, E> {
+        Ok(Value::Int32(value))
+    }
 
-            fn visit_f32<E>(self, value: f32) -> Result<Self::Value, E> {
-                Ok(Value::Float(value))
-            }
+    fn visit_u32<E>(self, value: u32) -> Result<Self::Value, E> {
+        Ok(Value::UInt32(value))
+    }
 
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(Value::Double(value))
-            }
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(match self {
+            Self::Binary => Value::Int64(value),
+            Self::Generic => Value::new_int(value),
+            Self::Pvz2 => Value::from_pvz2_i64(value),
+        })
+    }
 
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if value.starts_with("RTID(")
-                    && let Ok(rtid) = Rtid::from_str(value)
-                {
-                    return Ok(Value::Rtid(rtid));
-                }
-                Ok(Value::String(value.to_owned()))
-            }
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(match self {
+            Self::Binary => Value::UInt64(value),
+            Self::Generic => Value::new_uint(value),
+            Self::Pvz2 => Value::from_pvz2_u64(value),
+        })
+    }
 
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                self.visit_str(&value)
-            }
+    fn visit_f32<E>(self, value: f32) -> Result<Self::Value, E> {
+        Ok(Value::Float(value))
+    }
 
-            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::Binary(BinaryBlob(v.to_vec())))
-            }
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(match self {
+            Self::Pvz2 => Value::from_pvz2_f64(value),
+            _ => Value::Double(value),
+        })
+    }
 
-            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Value::Binary(BinaryBlob(v)))
-            }
+    fn visit_newtype_struct<D: de::Deserializer<'de>>(self, fields: D) -> Result<Value, D::Error> {
+        crate::de::rtid::decode(fields).map(Value::Rtid)
+    }
 
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Rtid(Rtid::Null))
-            }
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        self.visit_string(value.to_owned())
+    }
 
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Rtid(Rtid::Null))
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: de::Deserializer<'de>,
-            {
-                Deserialize::deserialize(deserializer)
-            }
-
-            fn visit_seq<V>(self, mut visitor: V) -> Result<Self::Value, V::Error>
-            where
-                V: SeqAccess<'de>,
-            {
-                let mut vec = Vec::new();
-                while let Some(elem) = visitor.next_element()? {
-                    vec.push(elem);
-                }
-                Ok(Value::Array(vec))
-            }
-
-            fn visit_map<V>(self, mut visitor: V) -> Result<Self::Value, V::Error>
-            where
-                V: MapAccess<'de>,
-            {
-                let mut entries = Vec::new();
-                while let Some((key, value)) = visitor.next_entry()? {
-                    entries.push((key, value));
-                }
-                Ok(Value::Object(entries))
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
+        if !matches!(self, Self::Binary) && value.starts_with("RTID(") {
+            let id = match self {
+                Self::Pvz2 => Rtid::from_pvz2_str(&value),
+                _ => Rtid::from_str(&value),
+            };
+            if let Ok(id) = id {
+                return Ok(Value::Rtid(id));
             }
         }
+        if matches!(self, Self::Pvz2)
+            && value.starts_with("$BINARY(")
+            && let Ok(blob) = BinaryBlob::from_str(&value)
+        {
+            return Ok(Value::Binary(blob));
+        }
+        Ok(Value::String(value))
+    }
 
-        deserializer.deserialize_any(ValueVisitor)
+    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::Binary(BinaryBlob(v.to_vec())))
+    }
+
+    fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::Binary(BinaryBlob(v)))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Rtid(Rtid::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Rtid(Rtid::Null))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<V>(self, mut visitor: V) -> Result<Self::Value, V::Error>
+    where
+        V: SeqAccess<'de>,
+    {
+        let mut vec = Vec::new();
+        while let Some(elem) = visitor.next_element_seed(self)? {
+            vec.push(elem);
+        }
+        Ok(Value::Array(vec))
+    }
+
+    fn visit_map<V>(self, mut visitor: V) -> Result<Self::Value, V::Error>
+    where
+        V: MapAccess<'de>,
+    {
+        let mut entries = Vec::new();
+        while let Some(key) = visitor.next_key()? {
+            let value = visitor.next_value_seed(self)?;
+            entries.push((key, value));
+        }
+        Ok(Value::Object(entries))
     }
 }

@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 pub enum Rtid {
     /// RTID zero / null.
     Null,
-    /// Format: group.id.obj@name
+    /// Text uses id.group.obj@name. The wire stores the group before the id.
     Uid {
         /// RTID group.
         group: u64,
@@ -39,6 +39,38 @@ pub enum Rtid {
 }
 
 impl Rtid {
+    /// Format a client JSON identifier. Missing UID names are written as `.`.
+    /// The first two components are decimal and the object is hexadecimal.
+    pub fn to_pvz2_string(&self) -> String {
+        match self {
+            Self::Uid {
+                id,
+                group,
+                obj,
+                name,
+            } => {
+                let parent = name.as_deref().filter(|s| !s.is_empty()).unwrap_or(".");
+                format!("RTID({id}.{group}.{obj:08x}@{parent})")
+            }
+            _ => self.to_string(),
+        }
+    }
+
+    /// Parse client JSON without guessing whether digits-only IDs are hex.
+    /// Explicit colon forms keep their runtime meaning.
+    pub fn from_pvz2_str(text: &str) -> Result<Self, Error> {
+        if text.starts_with("RTID(:") {
+            return text.parse();
+        }
+        let mut rtid = Self::from_runtime_str(text)?;
+        if let Self::Uid { name, .. } = &mut rtid
+            && name.as_deref() == Some(".")
+        {
+            *name = None;
+        }
+        Ok(rtid)
+    }
+
     /// Formats the RTID using PvZ2 runtime decimal conventions.
     pub fn to_runtime_string(&self) -> String {
         match self {
@@ -331,6 +363,9 @@ impl Serialize for Rtid {
     where
         S: ser::Serializer,
     {
+        if serializer.is_human_readable() {
+            return serializer.collect_str(self);
+        }
         match self {
             Rtid::Null => serializer.serialize_unit_variant("RTID", 0x84, "Zero"),
             _ => serializer.serialize_newtype_struct("RTID", &RtidBody(self)),
@@ -352,6 +387,13 @@ impl<'de> Deserialize<'de> for Rtid {
                 formatter.write_str("an RTID string")
             }
 
+            fn visit_newtype_struct<D: de::Deserializer<'de>>(
+                self,
+                fields: D,
+            ) -> Result<Rtid, D::Error> {
+                crate::de::rtid::decode(fields)
+            }
+
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
                 E: de::Error,
@@ -367,7 +409,11 @@ impl<'de> Deserialize<'de> for Rtid {
             }
         }
 
-        deserializer.deserialize_string(RtidVisitor)
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_string(RtidVisitor)
+        } else {
+            deserializer.deserialize_newtype_struct(crate::de::TYPED_VALUE, RtidVisitor)
+        }
     }
 }
 
@@ -406,8 +452,9 @@ impl Serialize for RtidBody<'_> {
             Rtid::Raw { name, parent } => {
                 let mut tup = serializer.serialize_tuple(3)?;
                 tup.serialize_element(&OverrideByte(3))?;
-                tup.serialize_element(name)?;
+                // Raw IDs are parent first on the wire, name first in text.
                 tup.serialize_element(parent)?;
+                tup.serialize_element(name)?;
                 tup.end()
             }
         }

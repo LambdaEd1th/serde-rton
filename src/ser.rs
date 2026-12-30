@@ -2,7 +2,7 @@
 //!
 //! [`to_bytes`] and [`to_writer`] write standard RTON files. [`to_compact_bytes`]
 //! and [`to_compact_writer`] write PvZ2's compact runtime RTON form from a
-//! semantic [`Value`] tree.
+//! semantic [`crate::Value`] tree.
 
 use byteorder::{LittleEndian, WriteBytesExt};
 use integer_encoding::VarIntWriter;
@@ -11,11 +11,10 @@ use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::io::Write;
 
-use crate::binary::BinaryBlob;
 use crate::error::{Error, Result};
-use crate::rtid::Rtid;
-use crate::tags::{COMPACT_FILE_VERSION, FILE_FOOTER, FILE_HEADER, RtonTag, STANDARD_FILE_VERSION};
-use crate::value::Value;
+use crate::tags::{FILE_FOOTER, FILE_HEADER, RtonTag, STANDARD_FILE_VERSION};
+mod compact;
+pub use compact::{decode_and_compact, to_compact_bytes, to_compact_writer, transcode_to_compact};
 
 // === Helper Functions for String Writing ===
 
@@ -25,8 +24,16 @@ fn fits_latin1_string(s: &str) -> bool {
 
 fn write_latin1_string_payload<W: Write>(writer: &mut W, s: &str) -> Result<()> {
     writer.write_varint(s.chars().count() as u64)?;
-    for ch in s.chars() {
-        writer.write_u8(ch as u8)?;
+    write_latin1(writer, s)
+}
+
+fn write_latin1<W: Write>(writer: &mut W, s: &str) -> Result<()> {
+    if s.is_ascii() {
+        writer.write_all(s.as_bytes())?;
+    } else {
+        for ch in s.chars() {
+            writer.write_u8(ch as u8)?;
+        }
     }
     Ok(())
 }
@@ -190,301 +197,6 @@ pub fn to_writer<W: Write, T: Serialize>(mut writer: W, value: &T) -> Result<()>
 
     write_footer(&mut writer)?;
     Ok(())
-}
-
-/// Serializes a semantic [`Value`] into PvZ2's compact runtime RTON form.
-///
-/// Compact RTON uses version [`COMPACT_FILE_VERSION`] and compact tags such as
-/// `0xB0`-`0xBC`. It is intended for runtime-compatible semantic output rather
-/// than preserving every original standard RTON tag.
-pub fn to_compact_bytes(value: &Value) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    to_compact_writer(&mut data, value)?;
-    Ok(data)
-}
-
-/// Serializes a semantic [`Value`] as compact runtime RTON into `writer`.
-pub fn to_compact_writer<W: Write>(mut writer: W, value: &Value) -> Result<()> {
-    let mut compact = CompactRtonWriter::new();
-    compact.write_header()?;
-    compact.write_value(value)?;
-    compact.write_footer()?;
-    writer.write_all(&compact.bytes)?;
-    Ok(())
-}
-
-struct CompactRtonWriter {
-    bytes: Vec<u8>,
-    compact_latin1_offsets_by_string: HashMap<String, u32>,
-    compact_utf32_offsets_by_string: HashMap<String, u32>,
-}
-
-impl CompactRtonWriter {
-    fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            compact_latin1_offsets_by_string: HashMap::new(),
-            compact_utf32_offsets_by_string: HashMap::new(),
-        }
-    }
-
-    fn write_header(&mut self) -> Result<()> {
-        self.bytes.write_all(FILE_HEADER)?;
-        self.bytes.write_u32::<LittleEndian>(COMPACT_FILE_VERSION)?;
-        Ok(())
-    }
-
-    fn write_footer(&mut self) -> Result<()> {
-        self.bytes.write_all(FILE_FOOTER)?;
-        Ok(())
-    }
-
-    fn position_u32(&self) -> Result<u32> {
-        u32::try_from(self.bytes.len())
-            .map_err(|_| Error::Message("Compact RTON exceeds u32".into()))
-    }
-
-    fn patch_u32(&mut self, offset: usize, value: u32) {
-        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_u8_tag(&mut self, tag: RtonTag) -> Result<()> {
-        self.bytes.write_u8(tag as u8)?;
-        Ok(())
-    }
-
-    fn write_aux_placeholder(&mut self) -> Result<usize> {
-        let offset = self.bytes.len();
-        self.bytes.write_u32::<LittleEndian>(0)?;
-        Ok(offset)
-    }
-
-    fn write_compact_string(&mut self, value: &str, paired: bool) -> Result<Option<usize>> {
-        if fits_latin1_string(value) {
-            self.write_compact_latin1_string(value, paired)
-        } else {
-            self.write_compact_utf32_string(value, paired)
-        }
-    }
-
-    fn write_compact_latin1_string(&mut self, value: &str, paired: bool) -> Result<Option<usize>> {
-        if let Some(&offset) = self.compact_latin1_offsets_by_string.get(value) {
-            self.write_u8_tag(if paired {
-                RtonTag::CompactLatin1StringReferenceWithValueOffset
-            } else {
-                RtonTag::CompactLatin1StringReference
-            })?;
-            self.bytes.write_u32::<LittleEndian>(offset)?;
-            return if paired {
-                self.write_aux_placeholder().map(Some)
-            } else {
-                Ok(None)
-            };
-        }
-
-        self.write_u8_tag(if paired {
-            RtonTag::CompactLatin1StringDefinitionWithValueOffset
-        } else {
-            RtonTag::CompactLatin1StringDefinition
-        })?;
-        self.bytes
-            .write_u32::<LittleEndian>(value.chars().count() as u32 + 1)?;
-        let offset = self.position_u32()?;
-        for ch in value.chars() {
-            self.bytes.write_u8(ch as u8)?;
-        }
-        self.bytes.write_u8(0)?;
-        self.compact_latin1_offsets_by_string
-            .insert(value.to_string(), offset);
-        if paired {
-            self.write_aux_placeholder().map(Some)
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn write_compact_utf32_string(&mut self, value: &str, paired: bool) -> Result<Option<usize>> {
-        if let Some(&offset) = self.compact_utf32_offsets_by_string.get(value) {
-            self.write_u8_tag(if paired {
-                RtonTag::CompactUtf32StringReferenceWithValueOffset
-            } else {
-                RtonTag::CompactUtf32StringReference
-            })?;
-            self.bytes.write_u32::<LittleEndian>(offset)?;
-            return if paired {
-                self.write_aux_placeholder().map(Some)
-            } else {
-                Ok(None)
-            };
-        }
-
-        self.write_u8_tag(if paired {
-            RtonTag::CompactUtf32StringDefinitionWithValueOffset
-        } else {
-            RtonTag::CompactUtf32StringDefinition
-        })?;
-        self.bytes
-            .write_u32::<LittleEndian>((value.chars().count() as u32 + 1) * 4)?;
-        let offset = self.position_u32()?;
-        for ch in value.chars() {
-            self.bytes.write_u32::<LittleEndian>(ch as u32)?;
-        }
-        self.bytes.write_u32::<LittleEndian>(0)?;
-        self.compact_utf32_offsets_by_string
-            .insert(value.to_string(), offset);
-        if paired {
-            self.write_aux_placeholder().map(Some)
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn write_utf8_string_payload(&mut self, value: &str) -> Result<()> {
-        self.bytes.write_varint(value.chars().count() as u64)?;
-        self.bytes.write_varint(value.len() as u64)?;
-        self.bytes.write_all(value.as_bytes())?;
-        Ok(())
-    }
-
-    fn write_rtid_payload(&mut self, value: &Rtid) -> Result<()> {
-        match value {
-            Rtid::Null => self.bytes.write_u8(0)?,
-            Rtid::Uid {
-                group,
-                id,
-                obj,
-                name,
-            } => {
-                if let Some(name) = name {
-                    self.bytes.write_u8(2)?;
-                    self.write_utf8_string_payload(name)?;
-                } else {
-                    self.bytes.write_u8(1)?;
-                }
-                self.bytes.write_varint(*group)?;
-                self.bytes.write_varint(*id)?;
-                self.bytes.write_u32::<LittleEndian>(*obj)?;
-            }
-            Rtid::Raw { name, parent } => {
-                self.bytes.write_u8(3)?;
-                self.write_utf8_string_payload(name)?;
-                self.write_utf8_string_payload(parent)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_binary_blob(&mut self, value: &BinaryBlob) -> Result<()> {
-        self.write_u8_tag(RtonTag::CompactBinaryBlob)?;
-
-        let mut hex_str = String::with_capacity(value.0.len() * 2);
-        for b in &value.0 {
-            write!(&mut hex_str, "{:02X}", b)?;
-        }
-
-        self.write_compact_latin1_string(&hex_str, false)?;
-        self.bytes.write_u32::<LittleEndian>(value.0.len() as u32)?;
-        self.bytes.write_all(&value.0)?;
-        Ok(())
-    }
-
-    fn write_array(&mut self, values: &[Value]) -> Result<()> {
-        self.write_u8_tag(RtonTag::CompactArrayBegin)?;
-        self.write_u8_tag(RtonTag::ArrayCapacity)?;
-        self.bytes.write_u32::<LittleEndian>(values.len() as u32)?;
-
-        let table_offset = self.bytes.len();
-        for _ in 0..=values.len() {
-            self.bytes.write_u32::<LittleEndian>(0)?;
-        }
-
-        for (idx, value) in values.iter().enumerate() {
-            let element_offset = self.position_u32()?;
-            self.patch_u32(table_offset + idx * 4, element_offset);
-            self.write_value(value)?;
-        }
-
-        let end_offset = self.position_u32()?;
-        self.patch_u32(table_offset + values.len() * 4, end_offset);
-        Ok(())
-    }
-
-    fn write_object(&mut self, entries: &[(String, Value)]) -> Result<()> {
-        self.write_u8_tag(RtonTag::CompactObjectBegin)?;
-        for (key, value) in entries {
-            let aux_offset = self.write_compact_string(key, true)?;
-            self.write_value(value)?;
-            if let Some(aux_offset) = aux_offset {
-                self.patch_u32(aux_offset, self.position_u32()?);
-            }
-        }
-        self.write_u8_tag(RtonTag::ObjectEnd)?;
-        Ok(())
-    }
-
-    fn write_value(&mut self, value: &Value) -> Result<()> {
-        match value {
-            Value::Null => {
-                self.write_u8_tag(RtonTag::CompactRtid)?;
-                self.bytes.write_u8(0)?;
-            }
-            Value::Bool(value) => {
-                self.write_u8_tag(RtonTag::CompactBoolean)?;
-                self.bytes.write_u8(u8::from(*value))?;
-            }
-            Value::Int8(value) => {
-                self.write_u8_tag(RtonTag::I8)?;
-                self.bytes.write_i8(*value)?;
-            }
-            Value::UInt8(value) => {
-                self.write_u8_tag(RtonTag::U8)?;
-                self.bytes.write_u8(*value)?;
-            }
-            Value::Int16(value) => {
-                self.write_u8_tag(RtonTag::I16)?;
-                self.bytes.write_i16::<LittleEndian>(*value)?;
-            }
-            Value::UInt16(value) => {
-                self.write_u8_tag(RtonTag::U16)?;
-                self.bytes.write_u16::<LittleEndian>(*value)?;
-            }
-            Value::Int32(value) | Value::VarIntI32(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::I32)?;
-                self.bytes.write_i32::<LittleEndian>(*value)?;
-            }
-            Value::UInt32(value) | Value::VarIntU32(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::U32)?;
-                self.bytes.write_u32::<LittleEndian>(*value)?;
-            }
-            Value::Int64(value) | Value::VarIntI64(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::I64)?;
-                self.bytes.write_i64::<LittleEndian>(*value)?;
-            }
-            Value::UInt64(value) | Value::VarIntU64(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::U64)?;
-                self.bytes.write_u64::<LittleEndian>(*value)?;
-            }
-            Value::Float(value) => {
-                self.write_u8_tag(RtonTag::F32)?;
-                self.bytes.write_f32::<LittleEndian>(*value)?;
-            }
-            Value::Double(value) => {
-                self.write_u8_tag(RtonTag::F64)?;
-                self.bytes.write_f64::<LittleEndian>(*value)?;
-            }
-            Value::String(value) => {
-                self.write_compact_string(value, false)?;
-            }
-            Value::Binary(value) => self.write_binary_blob(value)?,
-            Value::Rtid(value) => {
-                self.write_u8_tag(RtonTag::CompactRtid)?;
-                self.write_rtid_payload(value)?;
-            }
-            Value::Array(values) => self.write_array(values)?,
-            Value::Object(entries) => self.write_object(entries)?,
-        }
-        Ok(())
-    }
 }
 
 impl<W: Write> ser::Serializer for &mut Serializer<W> {
@@ -706,8 +418,13 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         Ok(())
     }
 
-    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple> {
-        Ok(self)
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple> {
+        if self.pending_rtid {
+            // RtidBody writes its fields inline after the RTID tag.
+            Ok(self)
+        } else {
+            self.serialize_seq(Some(len))
+        }
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
         let count = len.ok_or(Error::UnknownLength)?;
@@ -899,6 +616,9 @@ impl<W: Write> ser::SerializeTuple for &mut Serializer<W> {
         value.serialize(&mut **self)
     }
     fn end(self) -> Result<()> {
+        if !self.pending_rtid {
+            self.writer.write_u8(RtonTag::ArrayEnd as u8)?;
+        }
         Ok(())
     }
 }

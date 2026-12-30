@@ -50,7 +50,14 @@ fn curated_samples_decode_and_round_trip() {
             }
         };
 
-        match to_bytes(&value).and_then(|bytes| from_bytes::<Value>(&bytes)) {
+        match to_bytes(&value).and_then(|encoded| {
+            assert_eq!(
+                encoded.as_slice(),
+                bytes.as_slice(),
+                "{name}: standard bytes changed"
+            );
+            from_bytes::<Value>(&encoded)
+        }) {
             Ok(decoded) if decoded == value => {}
             Ok(_) => failures.push(format!("{name}: standard RTON semantic mismatch")),
             Err(err) => failures.push(format!("{name}: standard RTON round-trip failed: {err}")),

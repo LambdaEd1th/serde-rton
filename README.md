@@ -2,8 +2,8 @@
 
 `serde-rton` is a Serde-based reader and writer for PopCap/PvZ2 RTON files.
 
-The crate focuses on binary RTON. For JSON, use `serde_json` directly with
-Serde. There is no separate PvZ2 JSON bridge API in this crate.
+Use `Value` for generic Serde interchange, or wrap a value in `Pvz2` to
+read and write the client’s text conventions with your chosen Serde format.
 
 ## Features
 
@@ -106,10 +106,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Important JSON Semantics
+## PvZ2 text conventions
 
-JSON is a semantic text format here. It is not an exact RTON tag-preserving
-format.
+Use the `Pvz2` adapter for client JSON. The library has no runtime dependency
+on `serde_json`. When reading precise decimals, enable `serde_json`'s
+`float_roundtrip` feature.
+
+```rust
+use serde_rton::{Pvz2, Value, from_bytes, to_bytes};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let text = r#"{"id":"RTID(12.34.0000abcd@.)","value":1.5,"value":5}"#;
+    let Pvz2(tree) = serde_json::from_str::<Pvz2<Value>>(text)?;
+    let bytes = to_bytes(&tree)?;
+    let decoded: Value = from_bytes(&bytes)?;
+    assert_eq!(serde_json::to_string(&Pvz2(&decoded))?, text);
+    Ok(())
+}
+```
+
+- Raw IDs use `RTID(name@parent)` in text. Standard and compact files store
+  the parent first. Older exports may have their fields reversed. There is
+  no unambiguous way to detect that in an unversioned text file.
+- Client UIDs use decimal ID and group numbers, eight hex digits for the
+  object and `@.` for the unnamed form. `Rtid::from_pvz2_str` and
+  `to_pvz2_string` support this convention. Ordinary `FromStr` and `Display`
+  retain hexadecimal components. Runtime colon forms remain available.
+- Integer literals use `i32` when representable. Larger values retain their
+  range. A double is narrowed only if round-tripping through `f32` is exact.
+  Explicit Rust types and binary input retain their widths.
+- The adapter recognizes valid `$BINARY` strings. Keep the original binary
+  tree when editing if unmodified fields need to retain their original types.
+
+## Generic JSON semantics
+
+These rules apply to plain `Value` without the `Pvz2` adapter. JSON does
+not record the original RTON tags.
 
 - Integer width is not preserved. For example, `Value::Int32(1)` serializes as
   JSON number `1`; reading that JSON back into `Value` may produce
@@ -121,17 +153,17 @@ format.
 - Binary blobs serialize as strings like `"$BINARY(\"0A0B\", 2)"` in
   human-readable formats. Reading that JSON string back into `Value` produces a
   normal `Value::String`, not `Value::Binary`.
-- `Value::Null` serializes as JSON `null`, but JSON `null` is not currently
-  accepted by `Value` deserialization. For PvZ2 RTID-null semantics, use the
-  string `"RTID(0)"`.
+- `Value::Null` serializes as JSON `null`. Both `null` and `"RTID(0)"`
+  deserialize to `Value::Rtid(Rtid::Null)`.
 - `serde_json` does not accept `NaN`, `Infinity`, or `-Infinity` as input.
   Serializing non-finite Rust floats with `serde_json` produces JSON `null`,
   which is not a reversible `Value` representation.
 - Large `u64` values serialize as JSON numbers. Some JSON consumers, especially
   JavaScript, may lose precision above `2^53 - 1`.
 
-If you need exact binary semantics, keep the data in RTON and use
-`serde_rton::Value` plus `to_bytes` or `to_compact_bytes`.
+Keep the original bytes if an unchanged file must be identical. The binary
+`Value` path retains integer widths and RTID subtypes, but writers select
+canonical tags, string references and array capacities.
 
 ## Dynamic Value Editing
 
@@ -218,7 +250,18 @@ struct EncodedFields {
 
 PvZ2 also has a compact runtime RTON form using tags such as `0xB0`-`0xBC`.
 This crate can read compact files and can write semantic `Value` trees to the
-compact runtime form.
+compact runtime form. `FileVersion::from_header` reads the version word.
+An explicit root on a standard frame does not change the declared version.
+
+Compact arrays store a little-endian capacity and `capacity + 1` offsets.
+The last used offset points just past `0xFE`. Unused offsets are zero.
+Reading also accepts older markerless full arrays. Use `transcode_to_compact`
+on a complete frame to preserve spare capacity, or `decode_and_compact` when
+you need both the tree and bytes. A fresh `Value::Array` writes its element
+count as capacity. Offsets are relative to the beginning of the frame.
+To bound allocations from short inputs, transcoding permits unused offset
+slots totaling up to 64 MiB or the input length, whichever is larger.
+This allowance does not apply to slots for actual elements.
 
 ```rust
 use serde_rton::{to_compact_bytes, Value};
@@ -266,14 +309,16 @@ fn main() -> serde_rton::Result<()> {
 | Direct strings | `DirectStr<T>` | Forces direct string tags |
 | BinaryBlob | `BinaryBlob` / `Value::Binary` | Human-readable JSON emits `$BINARY(...)` text |
 | RTID | `Rtid` / `Value::Rtid` | Serialized SexyAppFramework `RtId`; human-readable JSON emits RTID strings |
-| Array | `Vec<T>` / `Value::Array` | Standard arrays may end before declared capacity |
+| Array | `Vec<T>` / `Value::Array` | Both encodings can end before the declared capacity |
 | Object | structs/maps / `Value::Object` | `Value` preserves order and duplicate keys |
 
 ## Project Layout
 
 - `src/lib.rs`: crate entry point and public re-exports.
-- `src/de.rs`: RTON deserializer.
-- `src/ser.rs`: standard and compact RTON serializers.
+- `src/de.rs` and `src/de/` handle deserialization, arrays and typed RTIDs.
+- `src/ser.rs` and `src/ser/compact.rs` write standard and compact frames.
+- `src/frame.rs` handles version detection and root validation.
+- `src/pvz2.rs` defines the opt-in text adapter.
 - `src/value.rs`: dynamic `Value` AST and Serde implementation.
 - `src/rtid.rs`: SexyAppFramework `RtId` value parsing and serialization.
 - `src/tags.rs`: file markers and tag identifiers.
@@ -298,8 +343,9 @@ checked with:
 - `RTON -> Value -> compact RTON -> Value`
 - `RTON -> Value -> serde_json -> Value -> RTON`
 
-The larger local corpus under `sample/`, when present, has also been checked
-with the same flow.
+`tests/pvz2_vectors.rs` checks synthetic fields against recorded iOS client
+outputs and tests offsets, formatted IDs, integer widths, and decimal input.
+The tests use no game installation or external service.
 
 ## License
 
