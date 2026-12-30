@@ -138,6 +138,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The adapter recognizes valid `$BINARY` strings. Keep the original binary
   tree when editing if unmodified fields need to retain their original types.
 
+### Typed strings and binary blocks
+
+A Rust string or object key such as `RTID(0)` now writes a literal string.
+Use `Value::Rtid(Rtid::Null)` for an explicit reference. The PvZ2 text
+adapter still recognizes RTID values. `Option<Rtid>` reads `84`, `83 00`
+and `BA 00` as `None`.
+
+The conventional `$BINARY("0102", 2)` form uses `Value::Binary`. For an
+independent description or marker, handle `Value::BinaryField` in exhaustive
+matches. For example, `$BINARY("0102", 2, 7, "696D67")` carries two raw bytes,
+marker 7 and the Latin-1 description `img`. Both strings use hex. This extended
+notation is for round trips through `Pvz2<Value>`. Compact stores the
+description and bytes but omits the standard marker. An unknown Compact
+description subtag uses `null` in the last position and can only be written
+back to Compact.
+
 ## Generic JSON semantics
 
 These rules apply to plain `Value` without the `Pvz2` adapter. JSON does
@@ -246,6 +262,51 @@ struct EncodedFields {
 }
 ```
 
+## Editing existing frames
+
+Use `Frame::from_bytes` to retain source encoding information. The source
+tree is immutable. Write the edited copy with `encode_edited` to reuse direct
+strings and separate narrow and wide tables at unchanged positions. New fields
+use normal encoding and arrays use their current lengths. Changes to key order
+or array length invalidate positional hints inside the affected container.
+
+```rust
+use serde_rton::{FileVersion, Frame, Value};
+
+fn set_flag(input: &[u8]) -> serde_rton::Result<Vec<u8>> {
+    let frame = Frame::from_bytes(input)?;
+    let mut edited = frame.value().clone();
+    if let Value::Object(entries) = &mut edited {
+        for (key, value) in entries {
+            if key == "enabled" {
+                *value = Value::Bool(true);
+            }
+        }
+    }
+    frame.encode_edited(&edited, FileVersion::Standard)
+}
+```
+
+Wide strings (`82` and `92`) accept paired CESU-8 surrogates. Writers emit
+standard UTF-8. Narrow strings always use Latin-1. Compact decoding removes
+only the final terminator, retaining text after embedded zero characters.
+
+## PvZ2 China compatibility
+
+Use `china::validate_frame(bytes)` before delivering a standard file to the
+China client or `china::transcode_to_compact(bytes)` to check and convert in
+one call. This profile requires an implicit root, string keys, matching wide
+string byte lengths and exact array counts. It rejects RTID groups and IDs
+above `u32::MAX` with their field paths. The checked converter writes an
+unnamed all-zero UID as null and uses `.` for an empty raw parent.
+
+For general editing, `from_bytes` and `transcode_to_compact` accept explicit
+standard roots and spare array slots, follow wide character counts and
+retain 64-bit UID components. `Frame::china_layout_issue` reports a layout
+problem without rejecting the generic read. `china::diagnostic` reports
+width issues and display risks such as embedded NULs. Deserialize text into
+`china::Text` to identify runtime colon forms before they lose their spelling.
+
 ## Compact Runtime RTON
 
 PvZ2 also has a compact runtime RTON form using tags such as `0xB0`-`0xBC`.
@@ -307,7 +368,7 @@ fn main() -> serde_rton::Result<()> {
 | Floats | `f32`, `f64` / `Value::Float`, `Value::Double` | Non-finite values are not JSON reversible |
 | Strings | `String` / `Value::String` | Standard writer interns strings by default |
 | Direct strings | `DirectStr<T>` | Forces direct string tags |
-| BinaryBlob | `BinaryBlob` / `Value::Binary` | Human-readable JSON emits `$BINARY(...)` text |
+| Binary block | `Value::Binary`, `Value::BinaryField` | `$BINARY(...)` retains independent payload and description bytes |
 | RTID | `Rtid` / `Value::Rtid` | Serialized SexyAppFramework `RtId`; human-readable JSON emits RTID strings |
 | Array | `Vec<T>` / `Value::Array` | Both encodings can end before the declared capacity |
 | Object | structs/maps / `Value::Object` | `Value` preserves order and duplicate keys |
@@ -328,6 +389,10 @@ fn main() -> serde_rton::Result<()> {
 - `samples/rton/`: curated real-world RTON fixtures.
 
 ## Testing
+
+`tests/china.rs` uses synthetic inputs and expected standard-to-Compact
+results from the China iOS 4.3.42.3 converter. Run `cargo test --test china`
+to exercise these alongside the generic compatibility checks.
 
 ```bash
 cargo fmt

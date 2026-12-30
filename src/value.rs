@@ -8,7 +8,7 @@
 //! Human-readable formats are semantic, not tag-preserving: integer widths,
 //! VarInt tags, and binary blob tags may not round-trip exactly through JSON.
 
-use crate::binary::BinaryBlob;
+use crate::binary::{BinaryBlob, BinaryField};
 use crate::rtid::Rtid;
 use crate::varint::VarInt;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -67,6 +67,8 @@ pub enum Value {
     String(String),
     /// Binary blob value.
     Binary(BinaryBlob),
+    /// Block with a nonstandard marker, description or Compact subtag.
+    BinaryField(Box<BinaryField>),
     /// Resource type identifier.
     Rtid(Rtid),
     /// Ordered array.
@@ -158,6 +160,7 @@ impl Serialize for Value {
             Value::Float(f) => serializer.serialize_f32(*f),
             Value::Double(d) => serializer.serialize_f64(*d),
             Value::String(s) => serializer.serialize_str(s),
+            Value::BinaryField(field) => field.serialize(serializer),
             Value::Binary(b) => {
                 if serializer.is_human_readable() {
                     serializer.serialize_str(&b.to_string())
@@ -204,24 +207,24 @@ impl<'de> Deserialize<'de> for Value {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Input {
+pub(crate) enum Input<'a> {
     Binary,
     Generic,
-    Pvz2,
+    Pvz2(Option<&'a std::cell::Cell<bool>>),
 }
 
-impl<'de> DeserializeSeed<'de> for Input {
+impl<'de> DeserializeSeed<'de> for Input<'_> {
     type Value = Value;
 
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
         match self {
             Self::Binary => d.deserialize_newtype_struct(crate::de::TYPED_VALUE, self),
-            Self::Generic | Self::Pvz2 => d.deserialize_any(self),
+            Self::Generic | Self::Pvz2(_) => d.deserialize_any(self),
         }
     }
 }
 
-impl<'de> Visitor<'de> for Input {
+impl<'de> Visitor<'de> for Input<'_> {
     type Value = crate::value::Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -260,7 +263,7 @@ impl<'de> Visitor<'de> for Input {
         Ok(match self {
             Self::Binary => Value::Int64(value),
             Self::Generic => Value::new_int(value),
-            Self::Pvz2 => Value::from_pvz2_i64(value),
+            Self::Pvz2(_) => Value::from_pvz2_i64(value),
         })
     }
 
@@ -268,7 +271,7 @@ impl<'de> Visitor<'de> for Input {
         Ok(match self {
             Self::Binary => Value::UInt64(value),
             Self::Generic => Value::new_uint(value),
-            Self::Pvz2 => Value::from_pvz2_u64(value),
+            Self::Pvz2(_) => Value::from_pvz2_u64(value),
         })
     }
 
@@ -278,13 +281,13 @@ impl<'de> Visitor<'de> for Input {
 
     fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
         Ok(match self {
-            Self::Pvz2 => Value::from_pvz2_f64(value),
+            Self::Pvz2(_) => Value::from_pvz2_f64(value),
             _ => Value::Double(value),
         })
     }
 
     fn visit_newtype_struct<D: de::Deserializer<'de>>(self, fields: D) -> Result<Value, D::Error> {
-        crate::de::rtid::decode(fields).map(Value::Rtid)
+        crate::de::payload::decode(fields)
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
@@ -294,18 +297,25 @@ impl<'de> Visitor<'de> for Input {
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
         if !matches!(self, Self::Binary) && value.starts_with("RTID(") {
             let id = match self {
-                Self::Pvz2 => Rtid::from_pvz2_str(&value),
+                Self::Pvz2(_) => Rtid::from_pvz2_str(&value),
                 _ => Rtid::from_str(&value),
             };
             if let Ok(id) = id {
+                if let Self::Pvz2(Some(runtime)) = self
+                    && value.starts_with("RTID(:")
+                {
+                    runtime.set(true);
+                }
                 return Ok(Value::Rtid(id));
             }
         }
-        if matches!(self, Self::Pvz2)
-            && value.starts_with("$BINARY(")
-            && let Ok(blob) = BinaryBlob::from_str(&value)
-        {
-            return Ok(Value::Binary(blob));
+        if matches!(self, Self::Pvz2(_)) && value.starts_with("$BINARY(") {
+            if let Ok(blob) = BinaryBlob::from_str(&value) {
+                return Ok(Value::Binary(blob));
+            }
+            if let Ok(field) = BinaryField::from_str(&value) {
+                return Ok(Value::BinaryField(Box::new(field)));
+            }
         }
         Ok(Value::String(value))
     }

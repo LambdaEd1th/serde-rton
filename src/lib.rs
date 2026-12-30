@@ -67,6 +67,7 @@
 //! by plain `serde_json`.
 
 pub mod binary;
+pub mod china;
 pub mod crypto;
 pub mod de;
 pub mod error;
@@ -78,9 +79,9 @@ pub mod tags;
 pub mod value;
 pub mod varint;
 
-pub use binary::BinaryBlob;
+pub use binary::{BinaryBlob, BinaryField};
 pub use error::{Error, Result};
-pub use frame::FileVersion;
+pub use frame::{FileVersion, Frame};
 pub use pvz2::Pvz2;
 pub use rtid::Rtid;
 pub use tags::{RtidPayloadTag, RtonTag};
@@ -756,12 +757,16 @@ mod tests {
         bytes.push(RtonTag::ObjectEnd as u8);
         finish_compact_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("marker should be ignored");
+        let decoded = from_bytes::<Value>(&bytes).expect("marker should be preserved");
         assert_eq!(
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::Binary(BinaryBlob(vec![0x0a, 0x0b]))
+                Value::BinaryField(Box::new(BinaryField {
+                    marker: 1,
+                    description: Some("0A0B".into()),
+                    data: BinaryBlob(vec![0xaa, 0xbb])
+                }))
             )])
         );
 
@@ -777,12 +782,16 @@ mod tests {
         bytes.push(RtonTag::ObjectEnd as u8);
         finish_compact_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("length mismatch should be ignored");
+        let decoded = from_bytes::<Value>(&bytes).expect("raw length is independent");
         assert_eq!(
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::Binary(BinaryBlob(vec![0x0a, 0x0b]))
+                Value::BinaryField(Box::new(BinaryField {
+                    marker: 0,
+                    description: Some("0A0B".into()),
+                    data: BinaryBlob(vec![0xaa, 0xbb, 0xcc])
+                }))
             )])
         );
     }
@@ -956,7 +965,11 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::Binary(BinaryBlob(vec![0x0a, 0x0b]))
+                Value::BinaryField(Box::new(BinaryField {
+                    marker: 0,
+                    description: Some("0A0B".into()),
+                    data: BinaryBlob(vec![0xaa, 0xbb])
+                }))
             )])
         );
     }
@@ -979,13 +992,17 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::Binary(BinaryBlob(vec![0x0a, 0x0b]))
+                Value::BinaryField(Box::new(BinaryField {
+                    marker: 0,
+                    description: Some("0A0B".into()),
+                    data: BinaryBlob(vec![0xaa, 0xbb, 0xcc])
+                }))
             )])
         );
     }
 
     #[test]
-    fn test_compact_binary_blob_unknown_inner_tag_matches_binary_fallback() {
+    fn test_compact_binary_blob_preserves_unknown_inner_tag() {
         let mut bytes = compact_file_prefix();
         bytes.push(RtonTag::CompactObjectBegin as u8);
         push_compact_latin1_def(&mut bytes, "bin", false);
@@ -1002,7 +1019,11 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::String("$BINARY(\"<unknown>\", 2)".to_string())
+                Value::BinaryField(Box::new(BinaryField {
+                    marker: 0xcc,
+                    description: None,
+                    data: BinaryBlob(vec![0xaa, 0xbb])
+                }))
             )])
         );
     }

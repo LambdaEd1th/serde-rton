@@ -40,7 +40,7 @@ impl<T: Borrow<Value>> Serialize for Pvz2<T> {
 impl<'de> Deserialize<'de> for Pvz2<Value> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
-            serde::de::DeserializeSeed::deserialize(Input::Pvz2, deserializer).map(Self)
+            serde::de::DeserializeSeed::deserialize(Input::Pvz2(None), deserializer).map(Self)
         } else {
             Value::deserialize(deserializer).map(Self)
         }

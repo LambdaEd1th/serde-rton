@@ -5,7 +5,14 @@
 //! uses the compact version marker.
 
 mod array;
+pub(crate) mod payload;
 pub(crate) mod rtid;
+mod wide;
+
+use crate::china::Issue;
+use crate::frame::{Layout, Style};
+pub use wide::preview_wide_string;
+use wide::read_wide_string;
 
 // Private Serde handshake. Generic string visitors keep the text projection.
 pub(crate) const TYPED_VALUE: &str = "$serde_rton::Value";
@@ -16,9 +23,9 @@ use serde::de::{self, DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::FileVersion;
 use crate::error::{Error, Result};
 use crate::tags::{FILE_FOOTER, RtidPayloadTag, RtonTag};
+use crate::{BinaryBlob, BinaryField, FileVersion};
 
 /// Serde deserializer for RTON streams.
 ///
@@ -35,7 +42,7 @@ pub struct Deserializer<'de, R> {
     version: FileVersion,
     pending_tag: Option<u8>,
     frame_start: u64,
-    array_capacities: Option<Vec<usize>>,
+    layout: Option<Layout>,
     phantom: std::marker::PhantomData<&'de ()>,
 }
 
@@ -55,7 +62,7 @@ impl<'de, R: Read> Deserializer<'de, R> {
             version: FileVersion::Standard,
             pending_tag: None,
             frame_start: 0,
-            array_capacities: None,
+            layout: None,
             phantom: std::marker::PhantomData,
         }
     }
@@ -67,7 +74,7 @@ macro_rules! read_primitive {
     };
 }
 
-fn read_latin1_chars_by_count<R: Read>(reader: &mut R, count: u64) -> Result<String> {
+fn read_payload<R: Read>(reader: &mut R, count: u64) -> Result<Vec<u8>> {
     let bytes = if count <= 64 * 1024 {
         let mut bytes = vec![0; count as usize];
         reader.read_exact(&mut bytes)?;
@@ -81,6 +88,11 @@ fn read_latin1_chars_by_count<R: Read>(reader: &mut R, count: u64) -> Result<Str
         }
         bytes
     };
+    Ok(bytes)
+}
+
+fn read_latin1_chars_by_count<R: Read>(reader: &mut R, count: u64) -> Result<String> {
+    let bytes = read_payload(reader, count)?;
     if bytes.is_ascii() {
         return Ok(String::from_utf8(bytes)?);
     }
@@ -92,61 +104,10 @@ fn read_latin1_string_payload<R: Read>(reader: &mut R) -> Result<String> {
     read_latin1_chars_by_count(reader, char_count)
 }
 
-fn read_utf8_chars_by_count<R: Read>(reader: &mut R, count: u64) -> Result<String> {
-    let mut s = String::with_capacity(count.min(4096) as usize);
-    let mut buf = [0; 4];
-    for _ in 0..count {
-        buf[0] = reader.read_u8()?;
-        let width = match buf[0] {
-            0x00..=0x7f => {
-                s.push(char::from(buf[0]));
-                continue;
-            }
-            0xc0..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf7 => 4,
-            first => return Err(Error::InvalidUtf8StartByte(first)),
-        };
-        reader.read_exact(&mut buf[1..width])?;
-        match std::str::from_utf8(&buf[..width]) {
-            Ok(ch) => s.push_str(ch),
-            // Keep the existing owned FromUtf8Error on malformed input.
-            Err(_) => s.push_str(&String::from_utf8(buf[..width].to_vec())?),
-        }
-    }
-    Ok(s)
-}
-
 fn read_utf8_string_payload<R: Read>(reader: &mut R) -> Result<String> {
     let char_count: u64 = reader.read_varint()?;
     let _byte_len: u64 = reader.read_varint()?;
-    read_utf8_chars_by_count(reader, char_count)
-}
-
-fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>> {
-    if !hex_str.is_ascii() {
-        return Err(Error::InvalidBinaryBlob("Non-ASCII hex string".into()));
-    }
-    if !hex_str.len().is_multiple_of(2) {
-        return Err(Error::InvalidBinaryBlob(format!(
-            "Odd-length hex string: {} characters",
-            hex_str.len()
-        )));
-    }
-
-    let mut bytes = Vec::with_capacity(hex_str.len() / 2);
-    for i in (0..hex_str.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(&hex_str[i..i + 2], 16)?);
-    }
-
-    Ok(bytes)
-}
-
-fn skip_blob_raw_payload<R: Seek>(reader: &mut R, len: u64) -> Result<()> {
-    let offset = i64::try_from(len)
-        .map_err(|_| Error::Message("BinaryBlob raw payload length exceeds i64".into()))?;
-    reader.seek(SeekFrom::Current(offset)).map_err(Error::Io)?;
-    Ok(())
+    wide::decode(reader, char_count, false).map(|(text, _)| text)
 }
 
 fn validate_footer<R: Read>(reader: &mut R) -> Result<()> {
@@ -179,27 +140,52 @@ pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 /// Compact offsets are relative to the reader position at entry. On success,
 /// the reader is positioned just after `DONE`, leaving any suffix untouched.
 pub fn from_reader<R: Read + Seek, T: DeserializeOwned>(reader: R) -> Result<T> {
-    read_frame(reader, false).map(|(value, _)| value)
+    read_frame(reader, false).map(|(value, _, _)| value)
 }
 
 pub(crate) fn read_frame<R: Read + Seek, T: DeserializeOwned>(
     mut reader: R,
-    capture_arrays: bool,
-) -> Result<(T, Vec<usize>)> {
+    capture_layout: bool,
+) -> Result<(T, FileVersion, Layout)> {
     let start = reader.stream_position()?;
     let mut header = [0; 8];
     reader.read_exact(&mut header)?;
     let version = FileVersion::from_header(&header)?;
     let mut de = Deserializer::new(reader);
     de.frame_start = start;
-    de.array_capacities = capture_arrays.then(Vec::new);
+    de.layout = capture_layout.then(Layout::default);
     de.version = version;
     let value = T::deserialize(&mut de)?;
     validate_footer(&mut de.reader)?;
-    Ok((value, de.array_capacities.unwrap_or_default()))
+    Ok((value, version, de.layout.unwrap_or_default()))
 }
 
 impl<'de, R: Read + Seek> Deserializer<'de, R> {
+    fn record_issue(&mut self, issue: impl FnOnce(u64) -> Issue) -> Result<()> {
+        if self.version == FileVersion::Standard
+            && let Some(layout) = &mut self.layout
+            && layout.issue.is_none()
+        {
+            let at = self.reader.stream_position()? - self.frame_start - 1;
+            layout.issue = Some(issue(at));
+        }
+        Ok(())
+    }
+
+    fn read_wide(&mut self) -> Result<String> {
+        let count: u64 = self.reader.read_varint()?;
+        let declared: u64 = self.reader.read_varint()?;
+        let (text, actual) = read_wide_string(&mut self.reader, count)?;
+        if declared != actual {
+            self.record_issue(|end| Issue::Length {
+                offset: end + 1 - actual,
+                declared,
+                actual,
+            })?;
+        }
+        Ok(text)
+    }
+
     fn peek_tag(&mut self) -> Result<u8> {
         if let Some(tag) = self.pending_tag {
             return Ok(tag);
@@ -268,15 +254,10 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         let data_offset = self.frame_position()?;
         let codepoint_count = byte_len / 4;
         let mut s = String::new();
-        let mut terminated = false;
-        for _ in 0..codepoint_count {
+        for index in 0..codepoint_count {
             let codepoint = self.reader.read_u32::<LittleEndian>()?;
-            if codepoint == 0 {
-                terminated = true;
-                continue;
-            }
-            if terminated {
-                continue;
+            if codepoint == 0 && index + 1 == codepoint_count {
+                break;
             }
             let ch = char::from_u32(codepoint).ok_or_else(|| {
                 Error::Message(format!("Invalid compact UTF-32 codepoint: {codepoint:#x}"))
@@ -309,17 +290,33 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         Ok(s)
     }
 
-    fn read_compact_binary_blob_hex_string(&mut self) -> Result<Option<String>> {
-        let tag_byte = self.reader.read_u8().map_err(Error::Io)?;
-        match tag_byte {
-            tag if tag == RtonTag::CompactLatin1StringDefinition as u8 => {
-                self.read_compact_latin1_string_definition(false).map(Some)
-            }
-            tag if tag == RtonTag::CompactLatin1StringReference as u8 => {
-                self.read_compact_latin1_string_reference(false).map(Some)
-            }
-            _ => Ok(None),
-        }
+    fn read_blob(&mut self, compact: bool) -> Result<BinaryField> {
+        let marker = self.reader.read_u8()?;
+        let (marker, description, len) = if compact {
+            let (marker, description) = match RtonTag::try_from(marker) {
+                Ok(RtonTag::CompactLatin1StringDefinition) => {
+                    (0, Some(self.read_compact_latin1_string_definition(false)?))
+                }
+                Ok(RtonTag::CompactLatin1StringReference) => {
+                    (0, Some(self.read_compact_latin1_string_reference(false)?))
+                }
+                _ => (marker, None),
+            };
+            (
+                marker,
+                description,
+                u64::from(self.reader.read_u32::<LittleEndian>()?),
+            )
+        } else {
+            let description = read_latin1_string_payload(&mut self.reader)?;
+            (marker, Some(description), self.reader.read_varint::<u64>()?)
+        };
+        let data = BinaryBlob(read_payload(&mut self.reader, len)?);
+        Ok(BinaryField {
+            marker,
+            description,
+            data,
+        })
     }
 }
 
@@ -332,12 +329,17 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             self.is_root = false;
             let version = self.version;
             if version.root_offset(self.peek_tag()?)? == 9 {
+                self.record_issue(|_| Issue::Root)?;
                 self.take_tag()?;
             }
             return visitor.visit_map(RtonMapAccess::new(self));
         }
         let tag_byte = self.take_tag()?;
         let tag = RtonTag::try_from(tag_byte).map_err(|_| Error::UnknownTag(tag_byte))?;
+
+        if let Some(layout) = &mut self.layout {
+            layout.record(tag);
+        }
 
         match tag {
             RtonTag::BooleanFalse => visitor.visit_bool(false),
@@ -407,11 +409,11 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             }
 
             RtonTag::StringUtf8Direct => {
-                let s = read_utf8_string_payload(&mut self.reader)?;
+                let s = self.read_wide()?;
                 visitor.visit_string(s)
             }
             RtonTag::StringUtf8Definition => {
-                let s = read_utf8_string_payload(&mut self.reader)?;
+                let s = self.read_wide()?;
                 self.standard_utf8_strings_by_index.push(s.clone());
                 visitor.visit_string(s)
             }
@@ -425,13 +427,13 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 visitor.visit_string(s)
             }
 
-            RtonTag::BinaryBlob => {
-                let _marker = self.reader.read_u8()?;
-                let hex_str = read_latin1_string_payload(&mut self.reader)?;
-                let declared_len = self.reader.read_varint::<u64>()?;
-                skip_blob_raw_payload(&mut self.reader, declared_len)?;
-
-                visitor.visit_byte_buf(decode_hex_bytes(&hex_str)?)
+            RtonTag::BinaryBlob | RtonTag::CompactBinaryBlob => {
+                let field = self.read_blob(tag == RtonTag::CompactBinaryBlob)?;
+                if typed && !field.is_canonical() {
+                    payload::visit_field(field, visitor)
+                } else {
+                    visitor.visit_byte_buf(field.data.0)
+                }
             }
 
             RtonTag::Rtid | RtonTag::CompactRtid | RtonTag::RtidNull => {
@@ -442,17 +444,6 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             RtonTag::CompactArrayBegin => self.read_array(true, visitor),
             RtonTag::ObjectBegin | RtonTag::CompactObjectBegin => {
                 visitor.visit_map(RtonMapAccess::new(self))
-            }
-
-            RtonTag::CompactBinaryBlob => {
-                let hex_str = self.read_compact_binary_blob_hex_string()?;
-                let declared_len = self.reader.read_u32::<LittleEndian>()?;
-                skip_blob_raw_payload(&mut self.reader, u64::from(declared_len))?;
-                if let Some(hex_str) = hex_str {
-                    visitor.visit_byte_buf(decode_hex_bytes(&hex_str)?)
-                } else {
-                    visitor.visit_string(format!("$BINARY(\"<unknown>\", {declared_len})"))
-                }
             }
 
             RtonTag::CompactBoolean => {
@@ -543,7 +534,7 @@ impl<'de, R: Read + Seek> de::Deserializer<'de> for &mut Deserializer<'de, R> {
             self.take_tag()?;
             return visitor.visit_none();
         }
-        if tag == RtonTag::CompactRtid as u8 {
+        if tag == RtonTag::Rtid as u8 || tag == RtonTag::CompactRtid as u8 {
             if self.reader.read_u8()? == RtidPayloadTag::Null as u8 {
                 self.take_tag()?;
                 return visitor.visit_none();
@@ -631,9 +622,30 @@ impl<'de, 'a, R: Read + Seek> de::MapAccess<'de> for RtonMapAccess<'a, 'de, R> {
     where
         K: de::DeserializeSeed<'de>,
     {
-        if self.de.peek_tag()? == RtonTag::ObjectEnd as u8 {
+        let tag = self.de.peek_tag()?;
+        if tag == RtonTag::ObjectEnd as u8 {
             self.de.take_tag()?;
             return Ok(None);
+        }
+        if self.de.layout.is_some() {
+            match RtonTag::try_from(tag) {
+                Ok(
+                    RtonTag::StringLatin1Direct
+                    | RtonTag::StringUtf8Direct
+                    | RtonTag::StringLatin1Definition
+                    | RtonTag::StringLatin1Reference
+                    | RtonTag::StringUtf8Definition
+                    | RtonTag::StringUtf8Reference,
+                ) => {}
+                Ok(RtonTag::Rtid | RtonTag::RtidNull | RtonTag::CompactRtid) => {
+                    // A permissive String visitor receives these keys as text.
+                    if let Some(layout) = &mut self.de.layout {
+                        layout.string(Style::Auto);
+                    }
+                    self.de.record_issue(|offset| Issue::Key { offset, tag })?;
+                }
+                _ => self.de.record_issue(|offset| Issue::Key { offset, tag })?,
+            }
         }
         seed.deserialize(&mut *self.de).map(Some)
     }

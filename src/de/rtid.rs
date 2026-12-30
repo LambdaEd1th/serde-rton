@@ -1,7 +1,6 @@
 //! Pass the payload to typed visitors before converting it to text. A raw name
 //! such as `1.2.3` cannot be distinguished from a UID after formatting.
 
-use std::fmt;
 use std::io::Read;
 
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -70,42 +69,8 @@ pub(super) fn visit<'de, V: Visitor<'de>>(
 pub(crate) fn decode<'de, D: de::Deserializer<'de>>(
     fields: D,
 ) -> std::result::Result<Rtid, D::Error> {
-    struct Payload;
-    impl<'de> Visitor<'de> for Payload {
-        type Value = Rtid;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("an RTON resource identifier payload")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Rtid, A::Error> {
-            fn field<'de, T: de::Deserialize<'de>, A: SeqAccess<'de>>(
-                seq: &mut A,
-            ) -> std::result::Result<T, A::Error> {
-                seq.next_element()?
-                    .ok_or_else(|| de::Error::custom("incomplete RTID"))
-            }
-
-            let byte: u8 = field(&mut seq)?;
-            let kind = Kind::try_from(byte).map_err(|_| de::Error::custom("invalid RTID kind"))?;
-            Ok(match kind {
-                Kind::Null => Rtid::Null,
-                Kind::RawString => Rtid::Raw {
-                    parent: field(&mut seq)?,
-                    name: field(&mut seq)?,
-                },
-                Kind::UidWithoutName | Kind::UidWithName => Rtid::Uid {
-                    name: if kind == Kind::UidWithName {
-                        Some(field(&mut seq)?)
-                    } else {
-                        None
-                    },
-                    group: field(&mut seq)?,
-                    id: field(&mut seq)?,
-                    obj: field(&mut seq)?,
-                },
-            })
-        }
+    match super::payload::decode(fields)? {
+        crate::Value::Rtid(id) => Ok(id),
+        _ => Err(de::Error::custom("expected an RTID")),
     }
-    fields.deserialize_seq(Payload)
 }

@@ -8,12 +8,12 @@ use byteorder::{LittleEndian, WriteBytesExt};
 use integer_encoding::VarIntWriter;
 use serde::{Serialize, ser};
 use std::collections::HashMap;
-use std::fmt::Write as FmtWrite;
 use std::io::Write;
 
 use crate::error::{Error, Result};
 use crate::tags::{FILE_FOOTER, FILE_HEADER, RtonTag, STANDARD_FILE_VERSION};
-mod compact;
+pub(crate) mod compact;
+use crate::frame::Style;
 pub use compact::{decode_and_compact, to_compact_bytes, to_compact_writer, transcode_to_compact};
 
 // === Helper Functions for String Writing ===
@@ -95,6 +95,13 @@ enum PendingVarInt {
     U64,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Inline {
+    None,
+    Rtid,
+    Binary,
+}
+
 /// Serde serializer for standard RTON streams.
 ///
 /// Most callers should use [`to_bytes`] or [`to_writer`]. Direct construction is
@@ -108,8 +115,9 @@ pub struct Serializer<W> {
     next_standard_utf8_string_index: u32,
     is_root: bool,
     pending_varint: PendingVarInt,
-    pending_rtid: bool,
+    inline: Inline,
     pending_direct_str: bool,
+    styles: std::vec::IntoIter<Style>,
 }
 
 impl<W: Write> Serializer<W> {
@@ -125,13 +133,14 @@ impl<W: Write> Serializer<W> {
             next_standard_utf8_string_index: 0,
             is_root: true,
             pending_varint: PendingVarInt::None,
-            pending_rtid: false,
+            inline: Inline::None,
             pending_direct_str: false,
+            styles: Vec::new().into_iter(),
         }
     }
 
-    fn write_interned_string(&mut self, v: &str) -> Result<()> {
-        if fits_latin1_string(v) {
+    fn write_interned_string(&mut self, v: &str, wide: bool) -> Result<()> {
+        if !wide && fits_latin1_string(v) {
             if let Some(&idx) = self.standard_latin1_indices_by_string.get(v) {
                 self.writer.write_u8(RtonTag::StringLatin1Reference as u8)?;
                 self.writer.write_varint(idx as u64)?;
@@ -159,8 +168,8 @@ impl<W: Write> Serializer<W> {
     /// Write a string directly (tags 0x81/0x82) without interning.
     /// This matches PvZ2's direct-string path (`arg3 == 0` in
     /// `sub_1024e76bc` / `sub_1024e77cc`).
-    fn write_direct_string(&mut self, v: &str) -> Result<()> {
-        if fits_latin1_string(v) {
+    fn write_direct_string(&mut self, v: &str, wide: bool) -> Result<()> {
+        if !wide && fits_latin1_string(v) {
             self.writer.write_u8(RtonTag::StringLatin1Direct as u8)?;
             write_latin1_string_payload(&mut self.writer, v)?;
         } else {
@@ -187,16 +196,25 @@ pub fn to_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 /// `StringUtf8Definition` and their reference tags. Wrap strings in
 /// [`crate::DirectStr`] to force direct string tags instead.
 pub fn to_writer<W: Write, T: Serialize>(mut writer: W, value: &T) -> Result<()> {
-    write_header(&mut writer)?;
+    write_frame(&mut writer, value, Vec::new())
+}
 
-    // Create serializer borrowing the writer
-    {
-        let mut serializer = Serializer::new(&mut writer);
-        value.serialize(&mut serializer)?;
-    }
+pub(crate) fn encode_edited(value: &crate::Value, styles: Vec<Style>) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    write_frame(&mut data, value, styles)?;
+    Ok(data)
+}
 
-    write_footer(&mut writer)?;
-    Ok(())
+fn write_frame<W: Write, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    styles: Vec<Style>,
+) -> Result<()> {
+    write_header(writer)?;
+    let mut serializer = Serializer::new(&mut *writer);
+    serializer.styles = styles.into_iter();
+    value.serialize(&mut serializer)?;
+    write_footer(writer)
 }
 
 impl<W: Write> ser::Serializer for &mut Serializer<W> {
@@ -221,11 +239,16 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         value: &T,
     ) -> Result<()> {
         match name {
-            "RTID" => {
-                self.writer.write_u8(RtonTag::Rtid as u8)?;
-                self.pending_rtid = true;
+            "RTID" | crate::binary::FIELD => {
+                let (tag, mode) = if name == "RTID" {
+                    (RtonTag::Rtid, Inline::Rtid)
+                } else {
+                    (RtonTag::BinaryBlob, Inline::Binary)
+                };
+                self.writer.write_u8(tag as u8)?;
+                let previous = std::mem::replace(&mut self.inline, mode);
                 let result = value.serialize(&mut *self);
-                self.pending_rtid = false;
+                self.inline = previous;
                 result
             }
             "VarIntI32" => {
@@ -289,7 +312,7 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         Ok(())
     }
     fn serialize_u32(self, v: u32) -> Result<()> {
-        if self.pending_rtid {
+        if self.inline == Inline::Rtid {
             self.writer.write_u32::<LittleEndian>(v)?;
             return Ok(());
         }
@@ -342,7 +365,7 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         Ok(())
     }
     fn serialize_u64(self, v: u64) -> Result<()> {
-        if self.pending_rtid {
+        if self.inline == Inline::Rtid {
             self.writer.write_varint(v)?;
             return Ok(());
         }
@@ -384,43 +407,45 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
     }
 
     fn serialize_str(self, v: &str) -> Result<()> {
-        if self.pending_rtid {
-            write_utf8_string_payload(&mut self.writer, v)?;
-            return Ok(());
+        match self.inline {
+            Inline::Rtid => return write_utf8_string_payload(&mut self.writer, v),
+            Inline::Binary => {
+                if !fits_latin1_string(v) {
+                    return Err(Error::InvalidBinaryBlob(
+                        "Description must be Latin-1".into(),
+                    ));
+                }
+                return write_latin1_string_payload(&mut self.writer, v);
+            }
+            Inline::None => {}
         }
-        if v == "*" {
+        // Keys and already-typed strings are literal. Only explicit RTIDs or
+        // the text adapter may interpret "RTID(0)" as a reference.
+        let style = self.styles.next().unwrap_or_default();
+        if style == Style::Asterisk && v == "*" {
             self.writer.write_u8(RtonTag::StringAsterisk as u8)?;
-            return Ok(());
-        }
-        if v == "RTID(0)" {
-            self.writer.write_u8(RtonTag::RtidNull as u8)?;
-            return Ok(());
-        }
-        if self.pending_direct_str {
-            self.write_direct_string(v)
+            Ok(())
+        } else if self.pending_direct_str || matches!(style, Style::Direct | Style::DirectWide) {
+            self.write_direct_string(v, style.wide())
         } else {
-            self.write_interned_string(v)
+            self.write_interned_string(v, style.wide())
         }
     }
 
     fn serialize_bytes(self, v: &[u8]) -> Result<()> {
-        self.writer.write_u8(RtonTag::BinaryBlob as u8)?;
-        self.writer.write_u8(0)?;
-
-        let mut hex_str = String::with_capacity(v.len() * 2);
-        for b in v {
-            write!(&mut hex_str, "{:02X}", b)?;
+        if self.inline != Inline::Binary {
+            self.writer.write_u8(RtonTag::BinaryBlob as u8)?;
+            self.writer.write_u8(0)?;
+            write_latin1_string_payload(&mut self.writer, &crate::binary::hex(v))?;
         }
-
-        write_latin1_string_payload(&mut self.writer, &hex_str)?;
         self.writer.write_varint(v.len() as u64)?;
         self.writer.write_all(v)?;
         Ok(())
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple> {
-        if self.pending_rtid {
-            // RtidBody writes its fields inline after the RTID tag.
+        if self.inline != Inline::None {
+            // Inline fields follow their tag without array framing.
             Ok(self)
         } else {
             self.serialize_seq(Some(len))
@@ -462,7 +487,9 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         Ok(())
     }
     fn serialize_u8(self, v: u8) -> Result<()> {
-        if v == 0 {
+        if self.inline == Inline::Binary {
+            self.writer.write_u8(v)?;
+        } else if v == 0 {
             self.writer.write_u8(RtonTag::U8Zero as u8)?;
         } else {
             self.writer.write_u8(RtonTag::U8 as u8)?;
@@ -616,7 +643,7 @@ impl<W: Write> ser::SerializeTuple for &mut Serializer<W> {
         value.serialize(&mut **self)
     }
     fn end(self) -> Result<()> {
-        if !self.pending_rtid {
+        if self.inline == Inline::None {
             self.writer.write_u8(RtonTag::ArrayEnd as u8)?;
         }
         Ok(())

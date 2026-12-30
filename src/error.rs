@@ -58,6 +58,9 @@ pub enum Error {
     ArrayCapacityExceeded,
 
     // === Format Specific Errors ===
+    #[error("{0}")]
+    China(#[from] crate::china::Issue),
+
     #[error("Invalid RTID format: {0}")]
     InvalidRtid(String),
 

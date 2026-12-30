@@ -41,8 +41,8 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 .map_err(|_| Error::ArrayOverflow)?;
             (capacity, None)
         };
-        if let Some(layout) = &mut self.array_capacities {
-            layout.push(capacity);
+        if let Some(layout) = &mut self.layout {
+            layout.capacities.push(capacity);
         }
         let mut array = Array {
             de: self,
@@ -81,6 +81,13 @@ impl<R: Read + Seek> Array<'_, '_, R> {
             return Ok(true);
         }
         if self.de.peek_tag()? == RtonTag::ArrayEnd as u8 {
+            if self.consumed != self.capacity {
+                self.de.record_issue(|offset| crate::china::Issue::Array {
+                    offset,
+                    declared: self.capacity,
+                    actual: self.consumed,
+                })?;
+            }
             // A full legacy inner array can end immediately before its
             // parent's FE. Its final offset already points here.
             let belongs_to_parent = match &self.offsets {

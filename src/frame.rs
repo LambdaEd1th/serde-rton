@@ -1,7 +1,8 @@
 //! Shared interpretation of the version word and optional root marker.
 
 use crate::{
-    Error, Result, RtonTag,
+    Error, Result, RtonTag, Value,
+    china::Issue,
     tags::{COMPACT_FILE_VERSION, FILE_HEADER, STANDARD_FILE_VERSION},
 };
 
@@ -38,6 +39,188 @@ impl FileVersion {
             (Self::Compact, _) => Err(Error::Message(
                 "Compact RTON version requires compact object root".into(),
             )),
+        }
+    }
+}
+
+/// A decoded frame and its source string tables. Use this when converting a
+/// frame directly or writing edits without changing untouched string widths.
+/// The source tree stays immutable so hints cannot drift when a value is edited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub(crate) version: FileVersion,
+    pub(crate) value: Value,
+    pub(crate) layout: Layout,
+    source_len: usize,
+}
+
+impl Frame {
+    /// Decode the same inputs accepted by [`crate::from_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let (value, version, layout) = crate::de::read_frame(std::io::Cursor::new(bytes), true)?;
+        Ok(Self {
+            value,
+            layout,
+            version,
+            source_len: bytes.len(),
+        })
+    }
+
+    /// Version declared by the original header.
+    pub fn version(&self) -> FileVersion {
+        self.version
+    }
+
+    /// Borrow the source tree.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Discard the layout and take ownership of the source tree.
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+
+    /// Transcode the original tree, including spare array slots.
+    pub fn to_compact(&self) -> Result<Vec<u8>> {
+        self.encode_compact(false)
+    }
+
+    pub(crate) fn encode_compact(&self, china: bool) -> Result<Vec<u8>> {
+        // Bound the number of unused offsets declared by a small frame.
+        let spare = self.source_len.max(64 * 1024 * 1024) / 4;
+        crate::ser::compact::encode(
+            &self.value,
+            &self.layout.capacities,
+            &self.layout.styles,
+            spare,
+            china,
+        )
+    }
+
+    /// Write current array lengths and canonical UTF-8. Reuse string forms
+    /// only for unchanged fields whose positions can still be matched.
+    pub fn encode_edited(&self, edited: &Value, target: FileVersion) -> Result<Vec<u8>> {
+        let mut styles = Vec::new();
+        if !self.layout.styles.is_empty() {
+            align(
+                &self.value,
+                edited,
+                &mut self.layout.styles.iter(),
+                &mut styles,
+            );
+        }
+        match target {
+            FileVersion::Standard => crate::ser::encode_edited(edited, styles),
+            FileVersion::Compact => crate::ser::compact::encode(edited, &[], &styles, 0, false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Layout {
+    pub capacities: Vec<usize>,
+    pub issue: Option<Issue>,
+    // Preorder includes object keys, excludes RTID and binary subfields.
+    pub styles: Vec<Style>,
+    count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Style {
+    #[default]
+    Auto,
+    Direct,
+    Wide,
+    DirectWide,
+    Asterisk,
+}
+
+impl Style {
+    pub fn wide(self) -> bool {
+        matches!(self, Self::Wide | Self::DirectWide)
+    }
+}
+
+impl Layout {
+    pub fn record(&mut self, tag: RtonTag) {
+        use RtonTag::*;
+        let style = match tag {
+            StringLatin1Direct => Style::Direct,
+            StringUtf8Direct => Style::DirectWide,
+            StringAsterisk => Style::Asterisk,
+            StringUtf8Definition
+            | StringUtf8Reference
+            | CompactUtf32StringDefinition
+            | CompactUtf32StringReference
+            | CompactUtf32StringDefinitionWithValueOffset
+            | CompactUtf32StringReferenceWithValueOffset => Style::Wide,
+            StringLatin1Definition
+            | StringLatin1Reference
+            | CompactLatin1StringDefinition
+            | CompactLatin1StringReference
+            | CompactLatin1StringDefinitionWithValueOffset
+            | CompactLatin1StringReferenceWithValueOffset => Style::Auto,
+            _ => return,
+        };
+        self.string(style);
+    }
+
+    pub fn string(&mut self, style: Style) {
+        // Common single-table frames don't need to allocate any style data.
+        if style != Style::Auto {
+            self.styles.resize(self.count, Style::Auto);
+            self.styles.push(style);
+        }
+        self.count += 1;
+    }
+}
+
+fn slots(value: &Value) -> usize {
+    match value {
+        Value::Object(fields) => fields.len() + fields.iter().map(|(_, v)| slots(v)).sum::<usize>(),
+        Value::Array(items) => items.iter().map(slots).sum(),
+        Value::String(_) => 1,
+        _ => 0,
+    }
+}
+
+fn align(old: &Value, new: &Value, source: &mut std::slice::Iter<'_, Style>, out: &mut Vec<Style>) {
+    if source.len() == 0 {
+        return;
+    }
+    match (old, new) {
+        (Value::Object(a), Value::Object(b))
+            if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0) =>
+        {
+            for ((_, before), (_, after)) in a.iter().zip(b) {
+                if source.len() == 0 {
+                    break;
+                }
+                out.push(source.next().copied().unwrap_or_default());
+                align(before, after, source, out);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (before, after) in a.iter().zip(b) {
+                if source.len() == 0 {
+                    break;
+                }
+                align(before, after, source, out);
+            }
+        }
+        (Value::String(a), Value::String(b)) if a == b => {
+            out.push(source.next().copied().unwrap_or_default());
+        }
+        _ => {
+            // A splice or changed key sequence invalidates positional hints
+            // inside this subtree. Its siblings can still use theirs.
+            if let Some(n) = slots(old).checked_sub(1) {
+                source.nth(n);
+            }
+            if source.len() != 0 {
+                out.resize(out.len() + slots(new), Style::Auto);
+            }
         }
     }
 }

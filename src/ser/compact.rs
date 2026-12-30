@@ -1,7 +1,6 @@
 //! Compact output is buffered so that offsets can be patched in place.
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::io::Write;
 
 use byteorder::{LittleEndian, WriteBytesExt};
@@ -9,7 +8,8 @@ use integer_encoding::VarIntWriter;
 
 use super::{fits_latin1_string, write_latin1, write_utf8_string_payload};
 use crate::{
-    BinaryBlob, Error, Result, Rtid, RtonTag, Value,
+    BinaryField, Error, Result, Rtid, RtonTag, Value,
+    frame::Style,
     tags::{COMPACT_FILE_VERSION, FILE_FOOTER, FILE_HEADER},
 };
 
@@ -19,7 +19,7 @@ use crate::{
 /// `0xB0`-`0xBC`. It is intended for runtime-compatible semantic output rather
 /// than preserving every original standard RTON tag.
 pub fn to_compact_bytes(value: &Value) -> Result<Vec<u8>> {
-    encode(value, &[], 0)
+    encode(value, &[], &[], 0, false)
 }
 
 /// Serialize a semantic [`Value`] as compact runtime RTON into `writer`.
@@ -40,19 +40,23 @@ pub fn transcode_to_compact(bytes: &[u8]) -> Result<Vec<u8>> {
 /// Editors can build their index from the same tree used for the conversion.
 /// The same spare capacity limit as [`transcode_to_compact`] applies.
 pub fn decode_and_compact(bytes: &[u8]) -> Result<(Value, Vec<u8>)> {
-    let (value, capacities) = crate::de::read_frame(std::io::Cursor::new(bytes), true)?;
-    // A few input bytes can declare gigabytes of unused slots. Allow at
-    // least 64 MiB of spare offsets, or the size of an existing larger
-    // frame. Actual elements never consume this allowance.
-    let spare_slots = bytes.len().max(64 * 1024 * 1024) / 4;
-    let compact = encode(&value, &capacities, spare_slots)?;
-    Ok((value, compact))
+    let frame = crate::Frame::from_bytes(bytes)?;
+    let compact = frame.to_compact()?;
+    Ok((frame.into_value(), compact))
 }
 
-fn encode(value: &Value, capacities: &[usize], spare_slots: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode(
+    value: &Value,
+    capacities: &[usize],
+    styles: &[Style],
+    spare_slots: usize,
+    china: bool,
+) -> Result<Vec<u8>> {
     let mut writer = CompactRtonWriter {
         bytes: Vec::new(),
-        offsets: HashMap::new(),
+        offsets: Default::default(),
+        styles: styles.iter(),
+        china,
         capacities: capacities.iter(),
         spare_slots,
     };
@@ -64,7 +68,9 @@ fn encode(value: &Value, capacities: &[usize], spare_slots: usize) -> Result<Vec
 
 struct CompactRtonWriter<'a> {
     bytes: Vec<u8>,
-    offsets: HashMap<Cow<'a, str>, u32>,
+    offsets: [HashMap<Cow<'a, str>, u32>; 2],
+    styles: std::slice::Iter<'a, Style>,
+    china: bool,
     // Captured in pre-order and used only while transcoding the exact tree.
     capacities: std::slice::Iter<'a, usize>,
     spare_slots: usize,
@@ -102,10 +108,22 @@ impl<'a> CompactRtonWriter<'a> {
         Ok(offset)
     }
 
-    fn write_compact_string(&mut self, value: Cow<'a, str>, paired: bool) -> Result<Option<usize>> {
+    fn write_string(&mut self, text: &'a str, paired: bool) -> Result<Option<usize>> {
+        let wide =
+            self.styles.next().copied().unwrap_or_default().wide() || !fits_latin1_string(text);
+        self.write_compact_string(Cow::Borrowed(text), paired, wide)
+    }
+
+    fn write_compact_string(
+        &mut self,
+        value: Cow<'a, str>,
+        paired: bool,
+        wide: bool,
+    ) -> Result<Option<usize>> {
         use RtonTag::*;
-        let offset = self.offsets.get(value.as_ref()).copied();
-        let latin = fits_latin1_string(&value);
+        let index = usize::from(wide);
+        let offset = self.offsets[index].get(value.as_ref()).copied();
+        let latin = !wide;
         self.write_u8_tag(match (latin, paired, offset.is_some()) {
             (true, false, false) => CompactLatin1StringDefinition,
             (true, false, true) => CompactLatin1StringReference,
@@ -134,7 +152,7 @@ impl<'a> CompactRtonWriter<'a> {
                     self.bytes.write_u32::<LittleEndian>(ch as u32)?;
                 }
             }
-            self.offsets.insert(value, offset);
+            self.offsets[index].insert(value, offset);
         }
         paired.then(|| self.write_aux_placeholder()).transpose()
     }
@@ -142,6 +160,14 @@ impl<'a> CompactRtonWriter<'a> {
     fn write_rtid_payload(&mut self, value: &Rtid) -> Result<()> {
         match value {
             Rtid::Null => self.bytes.write_u8(0)?,
+            Rtid::Uid {
+                group: 0,
+                id: 0,
+                obj: 0,
+                name: None,
+            } if self.china => {
+                self.bytes.write_u8(0)?;
+            }
             Rtid::Uid {
                 group,
                 id,
@@ -160,6 +186,11 @@ impl<'a> CompactRtonWriter<'a> {
             }
             Rtid::Raw { name, parent } => {
                 self.bytes.write_u8(3)?;
+                let parent = if self.china && parent.is_empty() {
+                    "."
+                } else {
+                    parent
+                };
                 write_utf8_string_payload(&mut self.bytes, parent)?;
                 write_utf8_string_payload(&mut self.bytes, name)?;
             }
@@ -167,17 +198,11 @@ impl<'a> CompactRtonWriter<'a> {
         Ok(())
     }
 
-    fn write_binary_blob(&mut self, value: &BinaryBlob) -> Result<()> {
-        self.write_u8_tag(RtonTag::CompactBinaryBlob)?;
-
-        let mut hex_str = String::with_capacity(value.0.len() * 2);
-        for b in &value.0 {
-            write!(&mut hex_str, "{:02X}", b)?;
-        }
-
-        self.write_compact_string(Cow::Owned(hex_str), false)?;
-        self.bytes.write_u32::<LittleEndian>(value.0.len() as u32)?;
-        self.bytes.write_all(&value.0)?;
+    fn write_block_data(&mut self, data: &[u8]) -> Result<()> {
+        let len = u32::try_from(data.len())
+            .map_err(|_| Error::InvalidBinaryBlob("Compact binary length exceeds u32".into()))?;
+        self.bytes.write_u32::<LittleEndian>(len)?;
+        self.bytes.write_all(data)?;
         Ok(())
     }
 
@@ -222,7 +247,7 @@ impl<'a> CompactRtonWriter<'a> {
     fn write_object(&mut self, entries: &'a [(String, Value)]) -> Result<()> {
         self.write_u8_tag(RtonTag::CompactObjectBegin)?;
         for (key, value) in entries {
-            let aux_offset = self.write_compact_string(Cow::Borrowed(key), true)?;
+            let aux_offset = self.write_string(key, true)?;
             self.write_value(value)?;
             if let Some(aux_offset) = aux_offset {
                 self.patch_u32(aux_offset, self.position_u32()?);
@@ -283,9 +308,28 @@ impl<'a> CompactRtonWriter<'a> {
                 self.bytes.write_f64::<LittleEndian>(*value)?;
             }
             Value::String(value) => {
-                self.write_compact_string(Cow::Borrowed(value), false)?;
+                self.write_string(value, false)?;
             }
-            Value::Binary(value) => self.write_binary_blob(value)?,
+            Value::Binary(blob) => {
+                self.write_u8_tag(RtonTag::CompactBinaryBlob)?;
+                self.write_compact_string(Cow::Owned(crate::binary::hex(&blob.0)), false, false)?;
+                self.write_block_data(&blob.0)?;
+            }
+            Value::BinaryField(field) => {
+                self.write_u8_tag(RtonTag::CompactBinaryBlob)?;
+                if let Some(description) = &field.description {
+                    if !fits_latin1_string(description) {
+                        return Err(Error::InvalidBinaryBlob(
+                            "Description must be Latin-1".into(),
+                        ));
+                    }
+                    self.write_compact_string(Cow::Borrowed(description), false, false)?;
+                } else {
+                    BinaryField::check_opaque_tag(field.marker)?;
+                    self.bytes.write_u8(field.marker)?;
+                }
+                self.write_block_data(&field.data.0)?;
+            }
             Value::Rtid(value) => {
                 self.write_u8_tag(RtonTag::CompactRtid)?;
                 self.write_rtid_payload(value)?;
