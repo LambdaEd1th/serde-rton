@@ -132,8 +132,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   refers to the raw name `a.b.c`. No hexadecimal ID guessing is applied.
 - The runtime protocol also accepts `RTID(:12.34)` and `RTID(:12.34@99)`.
   Use `to_runtime_string` for those short forms. The object after `@` is decimal.
-- JSON integers use `Int32` whenever possible. Larger positive integers use
-  `UInt32` or `UInt64`. Negative values below `i32::MIN` use `Int64`.
+- JSON, YAML and TOML integers use `Int32` whenever possible. Larger positive
+  integers use `UInt32` through `4294967295` and `UInt64` above that.
+  Negative values below `i32::MIN` use `Int64`.
 - A finite double becomes a `Float` only if conversion to `f32` and back is exact.
   For example, `1.5` becomes a `Float` and `0.1` stays a `Double`.
 - Keep the original binary tree if unmodified fields must retain exact types.

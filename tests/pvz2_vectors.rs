@@ -201,7 +201,8 @@ fn value_preserves_duplicates_and_handles_large_integers_without_truncation() {
 fn text_selects_client_numbers_at_signed_and_unsigned_boundaries() {
     let input = "[
         -9223372036854775808, -2147483649, -2147483648, -1, 0, 1, 2147483647,
-        2147483648, 4294967295, 4294967296, 18446744073709551615, 1.5, 0.1
+        2147483648, 4294967295, 4294967296, 9223372036854775807,
+        9223372036854775808, 18446744073709551615, 1.5, 0.1
     ]";
     let expected = Value::Array(vec![
         Value::Int64(i64::MIN),
@@ -214,12 +215,16 @@ fn text_selects_client_numbers_at_signed_and_unsigned_boundaries() {
         Value::UInt32(2_147_483_648),
         Value::UInt32(u32::MAX),
         Value::UInt64(4_294_967_296),
+        Value::UInt64(i64::MAX as u64),
+        Value::UInt64(1 << 63),
         Value::UInt64(u64::MAX),
         Value::Float(1.5),
         Value::Double(0.1),
     ]);
     assert_eq!(serde_json::from_str::<Value>(input).unwrap(), expected);
     assert_eq!(yaml_serde::from_str::<Value>(input).unwrap(), expected);
+    let toml: Value = toml::from_str(&format!("k = {input}")).unwrap();
+    assert_eq!(toml, object(expected));
 }
 
 #[test]

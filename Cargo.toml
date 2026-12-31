@@ -25,6 +25,7 @@ hex = { version = "0.4.3", optional = true }
 
 [dev-dependencies]
 serde_json = "1.0.157"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 yaml_serde = "0.10.7"
 
 [package.metadata.docs.rs]

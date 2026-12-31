@@ -96,9 +96,12 @@ pub enum Value {
 }
 
 impl Value {
-    /// Use `Int32` for signed literals in range and `Int64` otherwise.
+    /// Select by value even when a parser such as TOML reports positive integers as signed.
     pub fn from_pvz2_i64(value: i64) -> Self {
-        i32::try_from(value).map_or(Self::Int64(value), Self::Int32)
+        match u64::try_from(value) {
+            Ok(n) => Self::from_pvz2_u64(n),
+            Err(_) => i32::try_from(value).map_or(Self::Int64(value), Self::Int32),
+        }
     }
 
     /// Use `Int32` for small non-negative literals, then `UInt32` or `UInt64`.
