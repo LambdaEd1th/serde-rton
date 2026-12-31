@@ -10,7 +10,7 @@ pub(crate) mod rtid;
 mod wide;
 
 use crate::china::Issue;
-use crate::frame::{Layout, Style};
+use crate::frame::Layout;
 pub use wide::preview_wide_string;
 use wide::read_wide_string;
 
@@ -329,7 +329,6 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             self.is_root = false;
             let version = self.version;
             if version.root_offset(self.peek_tag()?)? == 9 {
-                self.record_issue(|_| Issue::Root)?;
                 self.take_tag()?;
             }
             return visitor.visit_map(RtonMapAccess::new(self));
@@ -527,6 +526,10 @@ impl<'de, R: Read + Seek> de::Deserializer<'de> for &mut Deserializer<'de, R> {
     where
         V: de::Visitor<'de>,
     {
+        if self.is_root {
+            // A frame always starts with an object, even for Option<T>.
+            return visitor.visit_some(self);
+        }
         // PvZ2 represents JSON null as RtidNull (0x84).  The compact
         // transcode path rewrites that as CompactRtid + Null (0xBA 0x00).
         let tag = self.peek_tag()?;
@@ -627,25 +630,11 @@ impl<'de, 'a, R: Read + Seek> de::MapAccess<'de> for RtonMapAccess<'a, 'de, R> {
             self.de.take_tag()?;
             return Ok(None);
         }
-        if self.de.layout.is_some() {
-            match RtonTag::try_from(tag) {
-                Ok(
-                    RtonTag::StringLatin1Direct
-                    | RtonTag::StringUtf8Direct
-                    | RtonTag::StringLatin1Definition
-                    | RtonTag::StringLatin1Reference
-                    | RtonTag::StringUtf8Definition
-                    | RtonTag::StringUtf8Reference,
-                ) => {}
-                Ok(RtonTag::Rtid | RtonTag::RtidNull | RtonTag::CompactRtid) => {
-                    // A permissive String visitor receives these keys as text.
-                    if let Some(layout) = &mut self.de.layout {
-                        layout.string(Style::Auto);
-                    }
-                    self.de.record_issue(|offset| Issue::Key { offset, tag })?;
-                }
-                _ => self.de.record_issue(|offset| Issue::Key { offset, tag })?,
-            }
+        // Check before dispatching to Serde. String visitors can also receive
+        // text projections of RTIDs, which are legal only in value position.
+        if !self.de.version.is_key_tag(tag) {
+            let offset = self.de.reader.stream_position()? - self.de.frame_start - 1;
+            return Err(Error::InvalidKey { offset, tag });
         }
         seed.deserialize(&mut *self.de).map(Some)
     }

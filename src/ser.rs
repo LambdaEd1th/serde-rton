@@ -13,6 +13,7 @@ use std::io::Write;
 use crate::error::{Error, Result};
 use crate::tags::{FILE_FOOTER, FILE_HEADER, RtonTag, STANDARD_FILE_VERSION};
 pub(crate) mod compact;
+mod key;
 use crate::frame::Style;
 pub use compact::{decode_and_compact, to_compact_bytes, to_compact_writer, transcode_to_compact};
 
@@ -610,7 +611,7 @@ impl<W: Write> ser::SerializeMap for &mut Serializer<W> {
     type Ok = ();
     type Error = Error;
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
-        key.serialize(&mut **self)
+        key.serialize(key::Key(self))
     }
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
         value.serialize(&mut **self)

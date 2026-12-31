@@ -1,4 +1,4 @@
-//! Shared interpretation of the version word and optional root marker.
+//! Frame version, object boundaries and source encoding information.
 
 use crate::{
     Error, Result, RtonTag, Value,
@@ -29,16 +29,49 @@ impl FileVersion {
         }
     }
 
-    /// Offset of the first key (or object end), relative to the frame start.
-    /// Tolerate explicit roots on standard files without changing their version.
+    /// Offset of the first key or object end. A standard root is implicit.
+    /// A Compact root begins with `0xb8`.
     pub fn root_offset(self, first: u8) -> Result<usize> {
         match (self, RtonTag::try_from(first).ok()) {
-            (_, Some(RtonTag::CompactObjectBegin))
-            | (Self::Standard, Some(RtonTag::ObjectBegin)) => Ok(9),
+            (Self::Standard, Some(RtonTag::ObjectBegin | RtonTag::CompactObjectBegin)) => Err(
+                Error::Message("Standard RTON requires an implicit root at byte 8".into()),
+            ),
             (Self::Standard, _) => Ok(8),
+            (Self::Compact, Some(RtonTag::CompactObjectBegin)) => Ok(9),
             (Self::Compact, _) => Err(Error::Message(
-                "Compact RTON version requires compact object root".into(),
+                "Compact RTON requires a compact object root at byte 8".into(),
             )),
+        }
+    }
+
+    /// Whether this byte starts a string key in an object of this encoding.
+    /// Literal values, including the asterisk shorthand, cannot stand in for keys.
+    pub fn is_key_tag(self, byte: u8) -> bool {
+        use RtonTag::*;
+        let Ok(tag) = RtonTag::try_from(byte) else {
+            return false;
+        };
+        match self {
+            Self::Standard => matches!(
+                tag,
+                StringLatin1Direct
+                    | StringUtf8Direct
+                    | StringLatin1Definition
+                    | StringLatin1Reference
+                    | StringUtf8Definition
+                    | StringUtf8Reference
+            ),
+            Self::Compact => matches!(
+                tag,
+                CompactLatin1StringDefinition
+                    | CompactLatin1StringReference
+                    | CompactUtf32StringDefinition
+                    | CompactUtf32StringReference
+                    | CompactLatin1StringDefinitionWithValueOffset
+                    | CompactLatin1StringReferenceWithValueOffset
+                    | CompactUtf32StringDefinitionWithValueOffset
+                    | CompactUtf32StringReferenceWithValueOffset
+            ),
         }
     }
 }
@@ -166,7 +199,7 @@ impl Layout {
         self.string(style);
     }
 
-    pub fn string(&mut self, style: Style) {
+    fn string(&mut self, style: Style) {
         // Common single-table frames don't need to allocate any style data.
         if style != Style::Auto {
             self.styles.resize(self.count, Style::Auto);

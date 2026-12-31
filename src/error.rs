@@ -39,6 +39,9 @@ pub enum Error {
     #[error("Unknown Identifier Byte: {0:#04x}")]
     UnknownTag(u8),
 
+    #[error("Expected a string key at byte {offset}, found tag {tag:#04x}")]
+    InvalidKey { offset: u64, tag: u8 },
+
     #[error("Unknown RTID sub-identifier: {0:#04x}")]
     UnknownRtidSubId(u8),
 
@@ -66,9 +69,6 @@ pub enum Error {
 
     #[error("Invalid BinaryBlob format: {0}")]
     InvalidBinaryBlob(String),
-
-    #[error("Encountered unsupported extended tag: {0}")]
-    UnsupportedExtendedTag(String),
 
     #[error("String length mismatch: expected {expected} bytes, got {actual} bytes")]
     StringLengthMismatch { expected: u64, actual: u64 },

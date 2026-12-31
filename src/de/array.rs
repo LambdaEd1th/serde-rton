@@ -80,32 +80,26 @@ impl<R: Read + Seek> Array<'_, '_, R> {
         if self.finished {
             return Ok(true);
         }
-        if self.de.peek_tag()? == RtonTag::ArrayEnd as u8 {
-            if self.consumed != self.capacity {
-                self.de.record_issue(|offset| crate::china::Issue::Array {
-                    offset,
-                    declared: self.capacity,
-                    actual: self.consumed,
-                })?;
+        if self.de.peek_tag()? != RtonTag::ArrayEnd as u8 {
+            if self.consumed < self.capacity {
+                return Ok(false);
             }
-            // A full legacy inner array can end immediately before its
-            // parent's FE. Its final offset already points here.
-            let belongs_to_parent = match &self.offsets {
-                Some(offsets) if self.consumed == self.capacity => {
-                    offsets[self.consumed] == self.de.frame_position()?
-                }
-                _ => false,
-            };
-            if !belongs_to_parent {
-                self.de.take_tag()?;
-            }
-        } else if self.consumed < self.capacity {
-            return Ok(false);
-        } else if self.offsets.is_none() {
-            return Err(Error::ArrayCapacityExceeded);
+            return Err(if self.offsets.is_some() {
+                Error::ArrayEndMismatch
+            } else {
+                Error::ArrayCapacityExceeded
+            });
         }
-        // Older writers omitted FE on full compact arrays. Accept them only
-        // at capacity and keep validating their end offset.
+        if self.consumed != self.capacity {
+            self.de.record_issue(|offset| crate::china::Issue::Array {
+                offset,
+                declared: self.capacity,
+                actual: self.consumed,
+            })?;
+        }
+        // Both encodings terminate even a full or empty array. The final used
+        // Compact offset points just past this array's own terminator.
+        self.de.take_tag()?;
         self.validate_offset()?;
         if let Some(offsets) = &self.offsets
             && offsets[self.consumed + 1..].iter().any(|&slot| slot != 0)

@@ -187,7 +187,7 @@ fn client_profile_preserves_duplicates_and_handles_large_integers_without_trunca
     assert_eq!(serde_json::from_str::<Value>("1").unwrap(), Value::UInt8(1));
     assert!(matches!(
         "RTID(a.b.c@Box)".parse::<Rtid>(),
-        Ok(Rtid::Uid { .. })
+        Ok(Rtid::Raw { .. })
     ));
     assert!(matches!(
         Rtid::from_pvz2_str("RTID(:12.34@99)").unwrap(),
@@ -273,26 +273,24 @@ fn rejects_inconsistent_compact_offsets_and_incomplete_payloads() {
     for i in 0..frame.len() {
         assert!(from_bytes::<Value>(&frame[..i]).is_err());
     }
-    let old = compact(&hex("b9fd010000002200000024000000bc01"));
-    assert_eq!(
-        from_bytes::<Value>(&old).unwrap(),
-        object(Value::Array(vec![Value::Bool(true)]))
-    );
 }
 
 #[test]
-fn legacy_nested_arrays_leave_the_outer_end_marker_for_their_parent() {
-    let frame = compact(&hex("b9fd01000000220000002d000000b9fd000000002c000000fe"));
-    let value = object(Value::Array(vec![Value::Array(vec![])]));
-    assert_eq!(from_bytes::<Value>(&frame).unwrap(), value);
-    assert_eq!(
-        serde_rton::transcode_to_compact(&frame).unwrap(),
-        to_compact_bytes(&value).unwrap()
-    );
+fn compact_arrays_require_their_own_end_marker() {
+    for body in [
+        "b9fd000000001e000000",                               // empty
+        "b9fd010000002200000024000000bc01",                   // full
+        "b9fd01000000220000002d000000b9fd000000002c000000fe", // one FE for two arrays
+        "b9fd01000000220000002d000000b9fd000000002d000000fe", // no outer FE
+    ] {
+        let frame = compact(&hex(body));
+        assert!(from_bytes::<Value>(&frame).is_err(), "{body}");
+        assert!(serde_rton::transcode_to_compact(&frame).is_err(), "{body}");
+    }
 }
 
 #[test]
-fn typed_ids_and_generic_strings_keep_their_non_client_text_conventions() {
+fn typed_and_generic_ids_share_the_client_text_convention() {
     use serde_rton::Rtid;
     #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
     struct Row {
@@ -309,8 +307,21 @@ fn typed_ids_and_generic_strings_keep_their_non_client_text_conventions() {
         obj: 0xabcd,
         name: None,
     };
-    let label = "RTID(c.22.0000abcd@)";
-    assert_eq!(serde_json::to_string(&uid).unwrap(), format!("\"{label}\""));
+    let label = "RTID(12.34.0000abcd@.)";
+    assert_eq!(uid.to_string(), label);
+    assert_eq!(uid.to_pvz2_string(), label);
+    assert_eq!(label.parse::<Rtid>().unwrap(), uid);
+    assert_eq!(uid.to_runtime_string(), "RTID(:12.34@43981)");
+    assert_eq!(
+        Rtid::from_runtime_str(&uid.to_runtime_string()).unwrap(),
+        uid
+    );
+    let json = format!("\"{label}\"");
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap(),
+        Value::Rtid(uid.clone())
+    );
+    assert_eq!(serde_json::to_string(&uid).unwrap(), json);
     assert_eq!(
         serde_json::from_str::<Rtid>(&serde_json::to_string(&uid).unwrap()).unwrap(),
         uid
@@ -346,25 +357,104 @@ fn typed_arrays_and_tuples_use_sequence_framing_outside_rtids() {
 }
 
 #[test]
-fn mixed_header_keeps_the_declared_encoding() {
-    use serde_rton::FileVersion;
-    let mut data = compact(&[0xbc, 1]);
+fn frame_root_must_match_the_version() {
+    use serde_rton::{FileVersion, Frame};
+    let data = compact(&[0xbc, 1]);
     assert_eq!(
         FileVersion::from_header(&data).unwrap(),
         FileVersion::Compact
     );
-    data[6] = 0;
-    assert_eq!(
-        FileVersion::from_header(&data).unwrap(),
-        FileVersion::Standard
-    );
-    assert_eq!(FileVersion::Standard.root_offset(data[8]).unwrap(), 9);
-    assert_eq!(
-        from_bytes::<Value>(&data).unwrap(),
-        object(Value::Bool(true))
-    );
-    assert!(FileVersion::Compact.root_offset(0x90).is_err());
+    assert_eq!(FileVersion::Compact.root_offset(0xb8).unwrap(), 9);
+    assert_eq!(FileVersion::Standard.root_offset(0xff).unwrap(), 8);
     assert!(FileVersion::from_header(&data[..7]).is_err());
+    for (version, marker) in [
+        (FileVersion::Standard, 0x85),
+        (FileVersion::Standard, 0xb8),
+        (FileVersion::Compact, 0x85),
+        (FileVersion::Compact, 0x90),
+        (FileVersion::Compact, 0xff),
+    ] {
+        assert!(version.root_offset(marker).is_err());
+        let mut frame = data.clone();
+        frame[6] = u8::from(version == FileVersion::Compact);
+        frame[8] = marker;
+        assert!(from_bytes::<Value>(&frame).is_err());
+        assert!(Frame::from_bytes(&frame).is_err());
+    }
+    let mut plain = standard(&[1]);
+    plain.insert(8, 0x85);
+    assert!(from_bytes::<Value>(&plain).is_err());
+    assert!(from_bytes::<Option<Value>>(b"RTON\x01\0\0\0\x84DONE").is_err());
+}
+
+#[test]
+fn keys_are_checked_before_deserializing_into_a_string_or_typed_map() {
+    use serde_rton::{Error, Frame, from_reader};
+    use std::{collections::BTreeMap, io::Cursor};
+    for (prefix, tag) in [
+        (&b"RTON\x01\0\0\0"[..], 0x84),
+        (b"RTON\x01\0\0\0", 0x83),
+        (b"RTON\x01\0\0\0", 0x02),
+        (b"RTON\x01\0\0\0", 0x01),
+        (b"RTON\x01\0\0\0", 0xb0),
+        (b"RTON\x01\0\0\0\x90\x01k\x85", 0x84),
+        (b"RTON\x01\0\x01\0\xb8", 0xba),
+        (b"RTON\x01\0\x01\0\xb8", 0x90),
+    ] {
+        let frame = [prefix, &[tag], b"\x01\xffDONE"].concat();
+        let invalid = |e| {
+            matches!(e, Error::InvalidKey { offset, tag: t }
+            if offset as usize == prefix.len() && tag == t)
+        };
+        assert!(invalid(from_bytes::<Value>(&frame).unwrap_err()));
+        assert!(invalid(Frame::from_bytes(&frame).unwrap_err()));
+        let mut stream = Cursor::new([&b"prefix"[..], &frame].concat());
+        stream.set_position(6);
+        assert!(invalid(from_reader::<_, Value>(&mut stream).unwrap_err()));
+    }
+    assert!(from_bytes::<BTreeMap<bool, bool>>(b"RTON\x01\0\0\0\x01\0\xffDONE").is_err());
+    let value = object(object(Value::Bool(true)));
+    for bytes in [to_bytes(&value).unwrap(), to_compact_bytes(&value).unwrap()] {
+        assert_eq!(from_bytes::<Value>(&bytes).unwrap(), value);
+    }
+}
+
+#[test]
+fn map_writers_only_emit_string_keys() {
+    use serde::{Serialize, Serializer, ser::SerializeMap};
+    use serde_rton::{DirectStr, Rtid};
+
+    struct Entry<K>(K);
+    impl<K: Serialize> Serialize for Entry<K> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(&self.0, &true)?;
+            map.end()
+        }
+    }
+
+    assert!(to_bytes(&Entry(Rtid::Null)).is_err());
+    assert!(
+        to_bytes(&Entry(Rtid::Raw {
+            name: "Leaf".into(),
+            parent: "Book".into()
+        }))
+        .is_err()
+    );
+    assert!(to_bytes(&Entry(true)).is_err());
+    assert!(to_bytes(&Entry(42)).is_err());
+    assert!(to_bytes(&Entry(vec!["x"])).is_err());
+    assert!(to_bytes(&Entry(Entry("key"))).is_err());
+    for key in ["*", "RTID(0)", "雪"] {
+        let expected = Value::Object(vec![(key.into(), Value::Bool(true))]);
+        let plain = to_bytes(&Entry(key)).unwrap();
+        let direct = to_bytes(&Entry(DirectStr(key))).unwrap();
+        assert!(matches!(direct[8], 0x81 | 0x82));
+        for bytes in [plain, direct] {
+            assert_eq!(from_bytes::<Value>(&bytes).unwrap(), expected);
+            serde_rton::china::validate_frame(&bytes).unwrap();
+        }
+    }
 }
 
 #[test]

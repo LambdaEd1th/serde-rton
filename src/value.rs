@@ -168,13 +168,7 @@ impl Serialize for Value {
                     b.serialize(serializer)
                 }
             }
-            Value::Rtid(rtid) => {
-                if serializer.is_human_readable() {
-                    serializer.serialize_str(&rtid.to_string())
-                } else {
-                    rtid.serialize(serializer)
-                }
-            }
+            Value::Rtid(rtid) => rtid.serialize(serializer),
             Value::Array(vec) => {
                 let mut seq = serializer.serialize_seq(Some(vec.len()))?;
                 for element in vec {
@@ -295,19 +289,17 @@ impl<'de> Visitor<'de> for Input<'_> {
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
-        if !matches!(self, Self::Binary) && value.starts_with("RTID(") {
-            let id = match self {
-                Self::Pvz2(_) => Rtid::from_pvz2_str(&value),
-                _ => Rtid::from_str(&value),
-            };
-            if let Ok(id) = id {
-                if let Self::Pvz2(Some(runtime)) = self
-                    && value.starts_with("RTID(:")
-                {
-                    runtime.set(true);
-                }
-                return Ok(Value::Rtid(id));
+        if !matches!(self, Self::Binary)
+            && value.starts_with("RTID(")
+            && let Ok(id) = Rtid::from_str(&value)
+        {
+            if let Self::Pvz2(Some(runtime)) = self
+                && value.starts_with("RTID(:")
+                && matches!(id, Rtid::Uid { .. })
+            {
+                runtime.set(true);
             }
+            return Ok(Value::Rtid(id));
         }
         if matches!(self, Self::Pvz2(_)) && value.starts_with("$BINARY(") {
             if let Ok(blob) = BinaryBlob::from_str(&value) {

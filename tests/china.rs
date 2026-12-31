@@ -30,12 +30,19 @@ fn object(value: Value) -> Value {
 }
 
 #[test]
-fn matches_china_converter_and_keeps_the_general_reader_permissive() {
+fn matches_china_converter_and_distinguishes_invalid_framing_from_regional_limits() {
     for line in include_str!("vectors/china.tsv").lines().skip(1) {
         let mut parts = line.split('\t');
         let name = parts.next().unwrap();
         let source = standard(parts.next().unwrap());
         let expected = parts.next().unwrap();
+        if matches!(name, "root/explicit-root" | "root/bare-null-id") {
+            assert_eq!(expected, "reject");
+            assert!(from_bytes::<Value>(&source).is_err());
+            assert!(transcode_to_compact(&source).is_err());
+            assert!(china::transcode_to_compact(&source).is_err());
+            continue;
+        }
         let tree = from_bytes::<Value>(&source).unwrap();
         let compact = transcode_to_compact(&source).unwrap();
         assert_eq!(from_bytes::<Value>(&compact).unwrap(), tree, "{name}");
@@ -263,14 +270,6 @@ fn syntax_advisories_do_not_change_raw_names_or_runtime_identifiers() {
 #[test]
 fn reports_framing_problems_at_the_actual_byte_offsets() {
     for (body, expected) in [
-        ("8590016b01ff", Issue::Root),
-        (
-            "8401ff",
-            Issue::Key {
-                offset: 8,
-                tag: 0x84,
-            },
-        ),
         (
             "90016b920101e4b8adff",
             Issue::Length {

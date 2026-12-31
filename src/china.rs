@@ -14,8 +14,6 @@ use crate::{FileVersion, Frame, Result, Rtid, Value};
 pub enum Issue {
     #[error("China RTON requires an implicit standard root at byte 8")]
     Root,
-    #[error("Expected a string key at byte {offset}, found tag {tag:#04x}")]
-    Key { offset: u64, tag: u8 },
     #[error("Wide string at byte {offset} declares {declared} bytes, consumed {actual}")]
     Length {
         offset: u64,

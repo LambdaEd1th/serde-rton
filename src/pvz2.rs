@@ -6,9 +6,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Value, value::Input};
 
-/// Opt into PvZ2 text semantics without changing generic `Value` or `Rtid` parsing.
-/// Decimal ID and group numbers, `@.` for unnamed UIDs, integer tags and
-/// exactly representable single-precision numbers follow the client writer.
+/// Read PvZ2 text with client number selection and binary block recognition.
+/// RTIDs use the same client spelling as ordinary [`Value`] and [`Rtid`](crate::Rtid).
 /// Objects keep their entry order and repeated names.
 ///
 /// ```
@@ -22,18 +21,7 @@ pub struct Pvz2<T>(pub T);
 
 impl<T: Borrow<Value>> Serialize for Pvz2<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let value = self.0.borrow();
-        if !serializer.is_human_readable() {
-            return value.serialize(serializer);
-        }
-        match value {
-            Value::Rtid(id) => serializer.serialize_str(&id.to_pvz2_string()),
-            Value::Array(items) => serializer.collect_seq(items.iter().map(Pvz2)),
-            Value::Object(entries) => {
-                serializer.collect_map(entries.iter().map(|(key, value)| (key, Pvz2(value))))
-            }
-            _ => value.serialize(serializer),
-        }
+        self.0.borrow().serialize(serializer)
     }
 }
 

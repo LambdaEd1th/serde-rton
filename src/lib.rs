@@ -337,30 +337,23 @@ mod tests {
             }
         );
 
-        // Explicit colon-prefixed full form; the no-colon runtime formatter is
-        // ambiguous with standard hex strings when id/group are digits only.
-        let r = Rtid::from_str("RTID(:1.2.0000000a@SomeName)").expect("colon full parse");
-        assert_eq!(
-            r,
-            Rtid::Uid {
-                id: 1,
-                group: 2,
-                obj: 0xa,
-                name: Some("SomeName".to_string()),
-            }
-        );
+        assert_eq!(r.to_runtime_string(), "RTID(:789.12@345)");
+        assert_eq!(r.to_string(), "RTID(789.12.00000159@.)");
+    }
 
-        // Existing hex format still works
-        let r = Rtid::from_str("RTID(1a.2b.0000000c@name)").expect("hex parse");
-        assert_eq!(
-            r,
-            Rtid::Uid {
-                id: 0x1a,
-                group: 0x2b,
-                obj: 0xc,
-                name: Some("name".to_string()),
-            }
-        );
+    #[test]
+    fn raw_names_are_never_guessed_to_be_hexadecimal_uids() {
+        for name in ["a.b.c", "1a.2b.0000000c", ":1.2.0000000a"] {
+            let text = format!("RTID({name}@Book)");
+            let raw = Rtid::Raw {
+                name: name.into(),
+                parent: "Book".into(),
+            };
+            assert_eq!(text.parse::<Rtid>().unwrap(), raw);
+            assert_eq!(Rtid::from_pvz2_str(&text).unwrap(), raw);
+            assert_eq!(Rtid::from_runtime_str(&text).unwrap(), raw);
+            assert_eq!(raw.to_string(), text);
+        }
     }
 
     #[test]
@@ -378,16 +371,25 @@ mod tests {
         );
         assert_eq!(r.to_runtime_string(), "RTID(10.20.0000000a@SomeName)");
 
-        let standard = Rtid::from_str("RTID(10.20.0000000a@SomeName)").expect("standard hex parse");
-        assert_eq!(
-            standard,
-            Rtid::Uid {
-                id: 0x10,
-                group: 0x20,
-                obj: 0xa,
-                name: Some("SomeName".to_string()),
-            }
-        );
+        let standard = Rtid::from_str("RTID(10.20.0000000a@SomeName)").unwrap();
+        assert_eq!(standard, r);
+        assert_eq!(standard.to_string(), "RTID(10.20.0000000a@SomeName)");
+    }
+
+    #[test]
+    fn identifiers_reject_numeric_overflow_without_falling_back_to_names() {
+        for text in [
+            "RTID(18446744073709551616.1.00000000@Book)",
+            "RTID(1.18446744073709551616.00000000@Book)",
+            "RTID(1.2.100000000@Book)",
+            "RTID(:1.2@4294967296)",
+            "RTID(:18446744073709551616.0)",
+        ] {
+            assert!(
+                matches!(text.parse::<Rtid>(), Err(Error::ParseInt(_))),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -672,7 +674,6 @@ mod tests {
     #[test]
     fn test_standard_utf8_string_uses_char_count_not_declared_byte_len() {
         let mut bytes = standard_file_prefix();
-        bytes.push(RtonTag::ObjectBegin as u8);
         push_standard_latin1_def(&mut bytes, "v");
         bytes.push(RtonTag::StringUtf8Direct as u8);
         bytes.push(2);
@@ -691,7 +692,6 @@ mod tests {
     #[test]
     fn test_rtid_utf8_name_uses_char_count_not_declared_byte_len() {
         let mut bytes = standard_file_prefix();
-        bytes.push(RtonTag::ObjectBegin as u8);
         push_standard_latin1_def(&mut bytes, "v");
         bytes.push(RtonTag::Rtid as u8);
         bytes.push(RtidPayloadTag::UidWithName as u8);
@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_legacy_compact_array_without_end_marker() {
+    fn rejects_unterminated_compact_array_even_with_zero_offsets() {
         let mut bytes = compact_file_prefix();
         bytes.push(RtonTag::CompactObjectBegin as u8);
         push_compact_latin1_def(&mut bytes, "arr", false);
@@ -894,15 +894,10 @@ mod tests {
         bytes.push(RtonTag::ObjectEnd as u8);
         finish_compact_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
-
-        assert_eq!(
-            decoded,
-            Value::Object(vec![(
-                "arr".to_string(),
-                Value::Array(vec![Value::Bool(true), Value::Bool(false)])
-            )])
-        );
+        assert!(matches!(
+            from_bytes::<Value>(&bytes),
+            Err(Error::ArrayEndMismatch)
+        ));
     }
 
     #[test]
@@ -925,6 +920,7 @@ mod tests {
         let second_offset = bytes.len() as u32;
         bytes.push(RtonTag::CompactBoolean as u8);
         bytes.push(0);
+        bytes.push(RtonTag::ArrayEnd as u8);
         let end_offset = bytes.len() as u32;
         bytes.push(RtonTag::ObjectEnd as u8);
         finish_compact_file(&mut bytes);

@@ -125,13 +125,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Raw IDs use `RTID(name@parent)` in text. Standard and compact files store
-  the parent first. Older exports may have their fields reversed. There is
-  no unambiguous way to detect that in an unversioned text file.
-- Client UIDs use decimal ID and group numbers, eight hex digits for the
-  object and `@.` for the unnamed form. `Rtid::from_pvz2_str` and
-  `to_pvz2_string` support this convention. Ordinary `FromStr` and `Display`
-  retain hexadecimal components. Runtime colon forms remain available.
+- Raw IDs use `RTID(name@parent)` in text. Both binary encodings store the
+  parent first. There is no automatic reversal of names from older exports.
+- `FromStr`, `Display`, Serde and `Pvz2` use decimal ID and group numbers,
+  eight hexadecimal digits for the object, and `@.` for unnamed UIDs.
+  `RTID(12.34.0000abcd@.)` means ID 12 and group 34. `RTID(a.b.c@Book)`
+  refers to the raw name `a.b.c`. No hexadecimal ID guessing is applied.
+- The runtime protocol also accepts `RTID(:12.34)` and `RTID(:12.34@99)`.
+  Use `to_runtime_string` for those short forms. The object after `@` is decimal.
 - Integer literals use `i32` when representable. Larger values retain their
   range. A double is narrowed only if round-tripping through `f32` is exact.
   Explicit Rust types and binary input retain their widths.
@@ -295,29 +296,40 @@ only the final terminator, retaining text after embedded zero characters.
 
 Use `china::validate_frame(bytes)` before delivering a standard file to the
 China client or `china::transcode_to_compact(bytes)` to check and convert in
-one call. This profile requires an implicit root, string keys, matching wide
-string byte lengths and exact array counts. It rejects RTID groups and IDs
+one call. This profile additionally requires matching wide string byte
+lengths and exact array counts. It rejects RTID groups and IDs
 above `u32::MAX` with their field paths. The checked converter writes an
 unnamed all-zero UID as null and uses `.` for an empty raw parent.
 
-For general editing, `from_bytes` and `transcode_to_compact` accept explicit
-standard roots and spare array slots, follow wide character counts and
-retain 64-bit UID components. `Frame::china_layout_issue` reports a layout
-problem without rejecting the generic read. `china::diagnostic` reports
+For general editing, `from_bytes` and `transcode_to_compact` accept spare
+array slots, follow wide character counts and retain 64-bit UID components.
+`Frame::china_layout_issue` reports a layout problem without rejecting the
+generic read. `china::diagnostic` reports
 width issues and display risks such as embedded NULs. Deserialize text into
 `china::Text` to identify runtime colon forms before they lose their spelling.
+
+## Frame rules
+
+Standard RTON starts with an implicit object immediately after the header.
+Compact RTON requires `0xB8` there. An explicit `0x85` or `0xB8` at the root
+of a standard frame is rejected. Nested objects retain their own start tags.
+
+Use string keys at every level. Standard keys use `81`, `82` or `90`–`93`,
+and Compact keys use `B0`–`B7`. The literal keys `"*"` and `"RTID(0)"`
+are valid strings. Value tags `02`, `83`, `84` and `BA` cannot serve as keys.
+`Error::InvalidKey` reports the tag and byte offset relative to the frame.
 
 ## Compact Runtime RTON
 
 PvZ2 also has a compact runtime RTON form using tags such as `0xB0`-`0xBC`.
 This crate can read compact files and can write semantic `Value` trees to the
 compact runtime form. `FileVersion::from_header` reads the version word.
-An explicit root on a standard frame does not change the declared version.
 
 Compact arrays store a little-endian capacity and `capacity + 1` offsets.
 The last used offset points just past `0xFE`. Unused offsets are zero.
-Reading also accepts older markerless full arrays. Use `transcode_to_compact`
-on a complete frame to preserve spare capacity, or `decode_and_compact` when
+Every array requires its own `0xFE`, even when empty or full. Compact files
+written without these markers are rejected. Use `transcode_to_compact` on a
+complete frame to preserve spare capacity, or `decode_and_compact` when
 you need both the tree and bytes. A fresh `Value::Array` writes its element
 count as capacity. Offsets are relative to the beginning of the frame.
 To bound allocations from short inputs, transcoding permits unused offset
@@ -377,7 +389,7 @@ fn main() -> serde_rton::Result<()> {
 
 - `src/lib.rs`: crate entry point and public re-exports.
 - `src/de.rs` and `src/de/` handle deserialization, arrays and typed RTIDs.
-- `src/ser.rs` and `src/ser/compact.rs` write standard and compact frames.
+- `src/ser.rs` and `src/ser/` write standard and compact frames and check map keys.
 - `src/frame.rs` handles version detection and root validation.
 - `src/pvz2.rs` defines the opt-in text adapter.
 - `src/value.rs`: dynamic `Value` AST and Serde implementation.
@@ -392,7 +404,7 @@ fn main() -> serde_rton::Result<()> {
 
 `tests/china.rs` uses synthetic inputs and expected standard-to-Compact
 results from the China iOS 4.3.42.3 converter. Run `cargo test --test china`
-to exercise these alongside the generic compatibility checks.
+to verify the regional rules alongside the shared frame checks.
 
 ```bash
 cargo fmt
