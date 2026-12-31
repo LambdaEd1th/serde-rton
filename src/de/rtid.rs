@@ -1,4 +1,4 @@
-//! Pass the payload to typed visitors before converting it to text. A raw name
+//! Pass the payload to typed visitors before converting it to text. An alias
 //! such as `1.2.3` cannot be distinguished from a UID after formatting.
 
 use std::io::Read;
@@ -26,13 +26,13 @@ impl<'de, R: Read> SeqAccess<'de> for Fields<'_, R> {
         self.index += 1;
         let value: Result<T::Value> = match (self.kind, index) {
             (kind, 0) => seed.deserialize((kind as u8).into_deserializer()),
-            (Kind::RawString, 1 | 2) | (Kind::UidWithName, 1) => {
+            (Kind::Alias, 1 | 2) | (Kind::UidWithTableName, 1) => {
                 seed.deserialize(read_utf8_string_payload(self.reader)?.into_deserializer())
             }
-            (Kind::UidWithoutName, 1 | 2) | (Kind::UidWithName, 2 | 3) => {
+            (Kind::UidWithoutTableName, 1 | 2) | (Kind::UidWithTableName, 2 | 3) => {
                 seed.deserialize(self.reader.read_varint::<u64>()?.into_deserializer())
             }
-            (Kind::UidWithoutName, 3) | (Kind::UidWithName, 4) => {
+            (Kind::UidWithoutTableName, 3) | (Kind::UidWithTableName, 4) => {
                 seed.deserialize(self.reader.read_u32::<LittleEndian>()?.into_deserializer())
             }
             _ => return Ok(None),
@@ -51,7 +51,7 @@ pub(super) fn visit<'de, V: Visitor<'de>>(
         Kind::Null
     } else {
         let byte = reader.read_u8()?;
-        Kind::try_from(byte).map_err(|_| Error::UnknownRtidSubId(byte))?
+        Kind::try_from(byte).map_err(|_| Error::UnknownRtidPayloadTag(byte))?
     };
     let fields = SeqAccessDeserializer::new(Fields {
         reader,

@@ -1,135 +1,151 @@
-//! RTID value parsing and serialization.
+//! Persistent RtDb object references and runtime handle syntax.
 
-use crate::error::Error;
+mod handle;
+pub use handle::RuntimeHandle;
+
+use crate::{Error, RtidPayloadTag, RtonTag};
 use serde::de::{self, Visitor};
 use serde::ser::{self, SerializeTuple};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// Resource type identifier used by PvZ2 RTON.
+/// Object reference used by PvZ2's RtDb.
 ///
-/// The binary RTON representation uses tag `0x83` for non-null RTIDs and
-/// `0x84` for RTID-null. Human-readable serializers emit RTIDs as strings such
-/// as `RTID(0)`, `RTID(id.group.obj@name)`, or `RTID(name@parent)`.
-#[derive(Debug, Clone, PartialEq)]
+/// Standard RTON uses `0x83` followed by a payload or `0x84` for null.
+/// Indexed RTON uses `0xBA` followed by a payload. Runtime short handles
+/// are a separate type, [`RuntimeHandle`], and require live table context.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rtid {
-    /// RTID zero / null.
+    /// No referenced object.
     Null,
-    /// Text uses id.group.obj@name. The wire stores the group before the id.
+    /// Persistent UID, displayed as `RTID(generation.slot.stamp@table)`.
+    ///
+    /// The names describe automatically generated UIDs. Explicit file UIDs
+    /// are independent of live handles. Always preserve all three components.
     Uid {
-        /// RTID group.
-        group: u64,
-        /// RTID id.
-        id: u64,
-        /// RTID object component.
-        obj: u32,
-        /// Optional RTID name.
-        name: Option<String>,
+        /// First decimal component in text, second VarInt on the wire.
+        generation: u64,
+        /// Second decimal component in text, first VarInt on the wire.
+        slot: u64,
+        /// Eight hexadecimal digits in text, little-endian u32 on the wire.
+        stamp: u32,
+        /// An absent field uses the current table (`@.` in text).
+        table_name: Option<String>,
     },
-    /// Format: name@parent
-    Raw {
-        /// Raw RTID name.
-        name: String,
-        /// Raw RTID parent.
-        parent: String,
+    /// Resolve `RTID(alias@table)` by selecting the table, then looking up the alias.
+    Alias {
+        /// Object alias within the selected table.
+        alias: String,
+        /// RtDb table name or `.` for the current table.
+        table: String,
     },
 }
 
 impl Rtid {
-    /// Client JSON uses decimal ID and group numbers, a hexadecimal object
-    /// component and `@.` for an unnamed UID.
-    pub fn to_pvz2_string(&self) -> String {
-        self.to_string()
-    }
-
-    /// Parse the client spelling, including the unnamed UID sentinel.
+    /// Interpret an RTID token using the PvZ2 text import rules.
+    ///
+    /// A missing or empty table, an incomplete numeric reference, or an
+    /// all-zero UID in the current table becomes null. The first digit
+    /// selects the UID branch, which reads decimal prefixes. Use
+    /// `text.parse::<Rtid>()` to keep ambiguous aliases during editing.
+    ///
+    /// ```
+    /// use serde_rton::Rtid;
+    /// assert_eq!(Rtid::from_pvz2_str("RTID(:34.12)")?, Rtid::Null);
+    /// assert_eq!(Rtid::from_pvz2_str("RTID(:34.12@4)")?, Rtid::Alias {
+    ///     alias: ":34.12".into(), table: "4".into()
+    /// });
+    /// # Ok::<_, serde_rton::Error>(())
+    /// ```
     pub fn from_pvz2_str(text: &str) -> Result<Self, Error> {
-        let mut rtid = Self::from_runtime_str(text)?;
-        if let Self::Uid { name, .. } = &mut rtid
-            && name.as_deref() == Some(".")
-        {
-            *name = None;
-        }
-        Ok(rtid)
-    }
-
-    /// The runtime protocol shortens unnamed UIDs and prints their object
-    /// number in decimal when present.
-    pub fn to_runtime_string(&self) -> String {
-        match self {
-            Self::Uid {
-                id,
-                group,
-                obj: 0,
-                name: None,
-            } => format!("RTID(:{id}.{group})"),
-            Self::Uid {
-                id,
-                group,
-                obj,
-                name: None,
-            } => format!("RTID(:{id}.{group}@{obj})"),
-            Self::Uid {
-                id,
-                group,
-                obj,
-                name: Some(name),
-            } => {
-                format!("RTID({id}.{group}.{obj:08x}@{name})")
-            }
-            _ => self.to_string(),
-        }
-    }
-
-    /// Parse a runtime identifier. A full UID uses decimal `id.group` and
-    /// a hexadecimal object. A short UID has the form `:id.group` or
-    /// `:id.group@obj`. Raw names are not guessed to be hexadecimal numbers.
-    pub fn from_runtime_str(text: &str) -> Result<Self, Error> {
-        let inner = text
-            .strip_prefix("RTID(")
-            .and_then(|s| s.strip_suffix(')'))
-            .filter(|s| !s.contains('\n'))
-            .ok_or_else(|| Error::InvalidRtid("Expected RTID(...)".into()))?;
-        if inner == "0" {
+        let Some((reference, table)) = inner(text)?.split_once('@') else {
+            return Ok(Self::Null);
+        };
+        if reference.is_empty() || table.is_empty() {
             return Ok(Self::Null);
         }
-        let (name, parent) = match inner.split_once('@') {
-            Some((name, parent)) => (name, Some(parent)),
-            None => (inner, None),
+        if !reference.as_bytes()[0].is_ascii_digit() {
+            return Ok(Self::Alias {
+                alias: reference.into(),
+                table: table.into(),
+            });
+        }
+        let Some((generation, rest)) = reference.split_once('.') else {
+            return Ok(Self::Null);
         };
-        if let Some(short) = name.strip_prefix(':')
-            && let Some((id, group)) = decimal_pair(short)
-            && parent.is_none_or(decimal)
-        {
-            return Ok(Self::Uid {
-                id: id.parse()?,
-                group: group.parse()?,
-                obj: parent.map(str::parse).transpose()?.unwrap_or(0),
-                name: None,
-            });
-        }
-        let parent = parent.ok_or_else(|| Error::InvalidRtid("Missing @parent".into()))?;
-        if let Some((pair, obj)) = name.rsplit_once('.')
-            && let Some((id, group)) = decimal_pair(pair)
-            && !obj.is_empty()
-            && obj.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Ok(Self::Uid {
-                id: id.parse()?,
-                group: group.parse()?,
-                obj: u32::from_str_radix(obj, 16)?,
-                name: (!parent.is_empty()).then(|| parent.to_owned()),
-            });
-        }
-        if name.is_empty() || parent.contains('@') {
-            return Err(Error::InvalidRtid("Expected name@parent".into()));
-        }
-        Ok(Self::Raw {
-            name: name.to_owned(),
-            parent: parent.to_owned(),
+        let Some((slot, stamp)) = rest.split_once('.') else {
+            return Ok(Self::Null);
+        };
+        let id = Self::uid(
+            decimal_prefix(generation)?,
+            decimal_prefix(slot)?,
+            stamp,
+            table,
+        )?;
+        Ok(if id.is_local_zero_uid() {
+            Self::Null
+        } else {
+            id
         })
     }
+
+    fn uid(generation: u64, slot: u64, stamp: &str, table: &str) -> Result<Self, Error> {
+        Ok(Self::Uid {
+            generation,
+            slot,
+            stamp: u32::from_str_radix(stamp, 16)?,
+            table_name: (table != ".").then(|| table.to_owned()),
+        })
+    }
+
+    pub(crate) fn is_local_zero_uid(&self) -> bool {
+        matches!(
+            self,
+            Self::Uid {
+                generation: 0,
+                slot: 0,
+                stamp: 0,
+                table_name: None
+            }
+        )
+    }
+
+    pub(crate) fn payload_tag(&self) -> RtidPayloadTag {
+        match self {
+            Self::Null => RtidPayloadTag::Null,
+            Self::Uid {
+                table_name: None, ..
+            } => RtidPayloadTag::UidWithoutTableName,
+            Self::Uid {
+                table_name: Some(_),
+                ..
+            } => RtidPayloadTag::UidWithTableName,
+            Self::Alias { .. } => RtidPayloadTag::Alias,
+        }
+    }
+}
+
+fn inner(text: &str) -> Result<&str, Error> {
+    text.strip_prefix("RTID(")
+        .and_then(|s| s.strip_suffix(')'))
+        .filter(|s| !s.contains('\n'))
+        .ok_or_else(|| Error::InvalidRtid("Expected RTID(...)".into()))
+}
+
+// The client consumes a leading decimal run and ignores the rest of each
+// component. Keep positive values wide so the checked profile can report them.
+fn decimal_prefix(text: &str) -> Result<u64, Error> {
+    let text = text.trim_ascii_start();
+    let rest = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let digits = &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()];
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    if text.starts_with('-') {
+        return Ok(u64::from(digits.parse::<u32>()?.wrapping_neg()));
+    }
+    Ok(digits.parse()?)
 }
 
 fn decimal(s: &str) -> bool {
@@ -137,8 +153,8 @@ fn decimal(s: &str) -> bool {
 }
 
 fn decimal_pair(pair: &str) -> Option<(&str, &str)> {
-    let (id, group) = pair.split_once('.')?;
-    (decimal(id) && decimal(group)).then_some((id, group))
+    let (first, second) = pair.split_once('.')?;
+    (decimal(first) && decimal(second)).then_some((first, second))
 }
 
 impl fmt::Display for Rtid {
@@ -146,15 +162,15 @@ impl fmt::Display for Rtid {
         match self {
             Self::Null => f.write_str("RTID(0)"),
             Self::Uid {
-                group,
-                id,
-                obj,
-                name,
+                generation,
+                slot,
+                stamp,
+                table_name,
             } => {
-                let parent = name.as_deref().filter(|s| !s.is_empty()).unwrap_or(".");
-                write!(f, "RTID({id}.{group}.{obj:08x}@{parent})")
+                let table = table_name.as_deref().unwrap_or(".");
+                write!(f, "RTID({generation}.{slot}.{stamp:08x}@{table})")
             }
-            Self::Raw { name, parent } => write!(f, "RTID({name}@{parent})"),
+            Self::Alias { alias, table } => write!(f, "RTID({alias}@{table})"),
         }
     }
 }
@@ -162,8 +178,34 @@ impl fmt::Display for Rtid {
 impl FromStr for Rtid {
     type Err = Error;
 
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::from_pvz2_str(text)
+    /// Parse an editable file reference. A short token without `@` imports
+    /// as null. With `@`, its left half is an alias. Neither denotes a UID.
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let body = inner(text)?;
+        if body == "0" {
+            return Ok(Self::Null);
+        }
+        if body.starts_with(':') && !body.contains('@') {
+            text.parse::<RuntimeHandle>()?;
+            return Ok(Self::Null);
+        }
+        let (reference, table) = body
+            .split_once('@')
+            .ok_or_else(|| Error::InvalidRtid("Missing @table".into()))?;
+        if reference.is_empty() || table.contains('@') {
+            return Err(Error::InvalidRtid("Expected alias@table".into()));
+        }
+        if let Some((pair, stamp)) = reference.rsplit_once('.')
+            && let Some((generation, slot)) = decimal_pair(pair)
+            && !stamp.is_empty()
+            && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Self::uid(generation.parse()?, slot.parse()?, stamp, table);
+        }
+        Ok(Self::Alias {
+            alias: reference.to_owned(),
+            table: table.to_owned(),
+        })
     }
 }
 
@@ -176,7 +218,9 @@ impl Serialize for Rtid {
             return serializer.collect_str(self);
         }
         match self {
-            Rtid::Null => serializer.serialize_unit_variant("RTID", 0x84, "Zero"),
+            Rtid::Null => {
+                serializer.serialize_unit_variant("RTID", RtonTag::RtidNull as u32, "Null")
+            }
             _ => serializer.serialize_newtype_struct("RTID", &RtidBody(self)),
         }
     }
@@ -233,49 +277,43 @@ impl Serialize for RtidBody<'_> {
     where
         S: ser::Serializer,
     {
+        let tag = self.0.payload_tag();
+        let field_count = match tag {
+            RtidPayloadTag::Null => 1,
+            RtidPayloadTag::UidWithoutTableName => 4,
+            RtidPayloadTag::UidWithTableName => 5,
+            RtidPayloadTag::Alias => 3,
+        };
+        let mut fields = serializer.serialize_tuple(field_count)?;
+        fields.serialize_element(&RtidSubtag(tag))?;
         match self.0 {
-            Rtid::Null => serializer.serialize_unit_variant("RTID", 0x84, "Zero"),
+            Rtid::Null => {}
             Rtid::Uid {
-                group,
-                id,
-                obj,
-                name,
+                generation,
+                slot,
+                stamp,
+                table_name,
             } => {
-                if let Some(name) = name {
-                    let mut tup = serializer.serialize_tuple(5)?;
-                    tup.serialize_element(&OverrideByte(2))?;
-                    tup.serialize_element(name)?;
-                    tup.serialize_element(group)?;
-                    tup.serialize_element(id)?;
-                    tup.serialize_element(obj)?;
-                    tup.end()
-                } else {
-                    let mut tup = serializer.serialize_tuple(4)?;
-                    tup.serialize_element(&OverrideByte(1))?;
-                    tup.serialize_element(group)?;
-                    tup.serialize_element(id)?;
-                    tup.serialize_element(obj)?;
-                    tup.end()
+                if let Some(table) = table_name {
+                    fields.serialize_element(table)?;
                 }
+                fields.serialize_element(slot)?;
+                fields.serialize_element(generation)?;
+                fields.serialize_element(stamp)?;
             }
-            Rtid::Raw { name, parent } => {
-                let mut tup = serializer.serialize_tuple(3)?;
-                tup.serialize_element(&OverrideByte(3))?;
-                // Raw IDs are parent first on the wire, name first in text.
-                tup.serialize_element(parent)?;
-                tup.serialize_element(name)?;
-                tup.end()
+            Rtid::Alias { alias, table } => {
+                fields.serialize_element(table)?;
+                fields.serialize_element(alias)?;
             }
         }
+        fields.end()
     }
 }
 
-struct OverrideByte(u8);
-impl Serialize for OverrideByte {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: ser::Serializer,
-    {
-        serializer.serialize_unit_variant("OverrideByte", self.0 as u32, "")
+/// Emit a bare payload tag in the Serde tuple without an integer value tag.
+struct RtidSubtag(RtidPayloadTag);
+impl Serialize for RtidSubtag {
+    fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit_variant("RtidSubtag", self.0 as u32, "")
     }
 }

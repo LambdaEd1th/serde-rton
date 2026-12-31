@@ -124,20 +124,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Raw IDs use `RTID(name@parent)` in text. Both binary encodings store the
-  parent first. There is no automatic reversal of names from older exports.
-- `FromStr`, `Display` and Serde use decimal ID and group numbers,
-  eight hexadecimal digits for the object, and `@.` for unnamed UIDs.
-  `RTID(12.34.0000abcd@.)` means ID 12 and group 34. `RTID(a.b.c@Book)`
-  refers to the raw name `a.b.c`. No hexadecimal ID guessing is applied.
-- The runtime protocol also accepts `RTID(:12.34)` and `RTID(:12.34@99)`.
-  Use `to_runtime_string` for those short forms. The object after `@` is decimal.
 - JSON, YAML and TOML integers use `Int32` whenever possible. Larger positive
   integers use `UInt32` through `4294967295` and `UInt64` above that.
   Negative values below `i32::MIN` use `Int64`.
 - A finite double becomes a `Float` only if conversion to `f32` and back is exact.
   For example, `1.5` becomes a `Float` and `0.1` stays a `Double`.
 - Keep the original binary tree if unmodified fields must retain exact types.
+
+### RtDb object references
+
+- `Rtid::Alias { alias, table }` displays as `RTID(Leaf@Book)`. Both encodings
+  store the table first, then the alias. A dot selects the current table.
+- `Rtid::Uid { generation, slot, stamp, table_name }` displays as
+  `RTID(12.34.0000abcd@.)`. The two decimal numbers appear in reverse order
+  on the wire, followed by the little-endian stamp. Subtag `01` omits the
+  table field. Subtag `02` includes it, even for an explicit `.`.
+- `RuntimeHandle` describes a live slot, generation and optional numeric
+  table ID. A stored UID may have been supplied externally. Resolving a live
+  handle requires the current RtDb table and its records.
+
+```rust
+use serde_rton::{Rtid, RuntimeHandle};
+
+fn main() -> serde_rton::Result<()> {
+    let text = "RTID(:34.12@4)";
+    let handle: RuntimeHandle = text.parse()?;
+    assert_eq!(handle.relative_to(4).to_string(), "RTID(:34.12)");
+    assert_eq!(Rtid::from_pvz2_str("RTID(:34.12)")?, Rtid::Null);
+    assert_eq!(Rtid::from_pvz2_str(text)?, Rtid::Alias {
+        alias: ":34.12".into(), table: "4".into()
+    });
+    Ok(())
+}
+```
+
+Use `Rtid::from_pvz2_str` to follow the client's token import rules. For
+example, `RTID(1Hero@Book)`, `RTID(Leaf@)` and `RTID(0.0.00000000@.)`
+import as null. The editable `FromStr` and Serde paths retain these values.
+Keep the binary source to distinguish a numeric-looking alias from a UID
+and an explicit `.` table field from an omitted one. Both parsers retain
+wide decimal fields for validation before writing to a 32-bit target.
 
 ### Typed strings and binary blocks
 
@@ -156,7 +182,9 @@ marker 7 and the Latin-1 description `img`. Both strings use hex. This extended
 notation round-trips through `Value`. Indexed RTON stores the
 description and bytes but omits the standard marker. An unknown Indexed
 description subtag uses `null` in the last position and can only be written
-back to Indexed RTON.
+back to Indexed RTON. Use `standard_marker()` for described fields and
+`opaque_indexed_tag()` for opaque fields. Only the applicable accessor
+returns `Some`.
 
 ## JSON round trips
 
@@ -194,9 +222,9 @@ fn main() -> serde_rton::Result<()> {
         entries.push(("score".to_string(), Value::Int16(1024)));
         entries.push((
             "resource".to_string(),
-            Value::Rtid(Rtid::Raw {
-                name: "Plant".to_string(),
-                parent: "Images".to_string(),
+            Value::Rtid(Rtid::Alias {
+                alias: "Plant".to_string(),
+                table: "Images".to_string(),
             }),
         ));
     }
@@ -259,6 +287,12 @@ struct EncodedFields {
 }
 ```
 
+The adaptive signed writers can choose a raw VarInt (`24` or `44`).
+Signed `VarInt<T>` wrappers force ZigZag (`25` or `45`). Unsigned wrappers
+use `28` or `48`. A raw payload with its high bit set reads as an unsigned
+`Value` to retain the full magnitude. `Frame::to_indexed` keeps the original
+signed tag and bits for client conversion. Edited values use their own types.
+
 ## Editing existing frames
 
 Use `Frame::from_bytes` to retain source encoding information. The source
@@ -293,16 +327,16 @@ only the final terminator, retaining text after embedded zero characters.
 Use `china::validate_frame(bytes)` before delivering a standard file to the
 China client or `china::transcode_to_indexed(bytes)` to check and convert in
 one call. This profile additionally requires matching wide string byte
-lengths and exact array counts. It rejects RTID groups and IDs
+lengths and exact array counts. It rejects UID slots and generations
 above `u32::MAX` with their field paths. The checked converter writes an
-unnamed all-zero UID as null and uses `.` for an empty raw parent.
+all-zero UID without a table field as null and uses `.` for an empty alias table.
 
 For general editing, `from_bytes` and `transcode_to_indexed` accept spare
 array slots, follow wide character counts and retain 64-bit UID components.
 `Frame::china_layout_issue` reports a layout problem without rejecting the
 generic read. `china::diagnostic` reports
 width issues and display risks such as embedded NULs. Deserialize text into
-`china::Text` to identify runtime colon forms before they lose their spelling.
+`china::Text` and check `has_runtime_handle` before a short handle loses its spelling.
 
 ## Frame rules
 
@@ -322,6 +356,11 @@ when loading resources. `FileVersion::from_header` distinguishes the two
 encodings. The indexed layout uses tags `0xB0`–`0xBC` and adds offsets so the
 reader can skip a field or locate an array element directly. These offsets
 usually increase the file size.
+
+Indexed references point to string data by frame-relative byte offset.
+Standard references use a zero-based table index. Indexed key tags `B4`–`B7`
+also carry the offset immediately after the associated value, where the next
+key or the object terminator begins.
 
 Indexed arrays store a little-endian capacity and `capacity + 1` offsets.
 The last used offset points just past `0xFE`. Unused offsets are zero.
@@ -379,7 +418,7 @@ fn main() -> serde_rton::Result<()> {
 | Strings | `String` / `Value::String` | Standard writer interns strings by default |
 | Direct strings | `DirectStr<T>` | Forces direct string tags |
 | Binary block | `Value::Binary`, `Value::BinaryField` | `$BINARY(...)` retains independent payload and description bytes |
-| RTID | `Rtid` / `Value::Rtid` | Serialized SexyAppFramework `RtId`; human-readable JSON emits RTID strings |
+| RTID | `Rtid` / `Value::Rtid` | RtDb object references use `RTID(...)` strings in JSON |
 | Array | `Vec<T>` / `Value::Array` | Both encodings can end before the declared capacity |
 | Object | structs/maps / `Value::Object` | `Value` preserves order and duplicate keys |
 
@@ -390,16 +429,18 @@ fn main() -> serde_rton::Result<()> {
 - `src/ser.rs` and `src/ser/` write standard and indexed frames and check map keys.
 - `src/frame.rs` handles version detection and root validation.
 - `src/value.rs` defines the dynamic tree, Serde implementation and client text rules.
-- `src/rtid.rs`: SexyAppFramework `RtId` value parsing and serialization.
-- `src/tags.rs`: file markers and tag identifiers.
-- `src/binary.rs`: `BinaryBlob` support.
+- `src/rtid.rs` and `src/rtid/handle.rs` separate file references and live handles.
+- `src/tags.rs` defines the file markers, value tags and RTID subtags.
+- `src/binary.rs` handles `BinaryBlob` and `BinaryField`.
 - `src/varint.rs`: `VarInt` and `DirectStr` wrappers.
 - `src/crypto.rs`: encrypted RTON helpers.
 - `samples/rton/`: curated real-world RTON fixtures.
 
 ## Testing
 
-`tests/china.rs` uses synthetic inputs and expected Standard-to-Indexed
+`tests/rtid.rs` and `tests/pvz2_vectors.rs` check synthetic object references,
+integer boundaries and key offsets against both iOS clients (international
+13.6.3 and China 4.3.42.3). `tests/china.rs` uses synthetic inputs and expected Standard-to-Indexed
 results from the China iOS 4.3.42.3 converter. Run `cargo test --test china`
 to verify the regional rules alongside the shared frame checks.
 

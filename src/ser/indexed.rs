@@ -8,8 +8,9 @@ use integer_encoding::VarIntWriter;
 
 use super::{fits_latin1_string, write_latin1, write_utf8_string_payload};
 use crate::{
-    BinaryField, Error, Result, Rtid, RtonTag, Value,
-    frame::Style,
+    Error, Result, Rtid, RtidPayloadTag, RtonTag, Value,
+    binary::BinaryMetadata,
+    frame::{FrameLayout, StringStyle, array_table_end},
     tags::{FILE_FOOTER, FILE_HEADER, INDEXED_FILE_VERSION},
 };
 
@@ -19,7 +20,7 @@ use crate::{
 /// standard tag choices may change. For an unedited frame with spare array
 /// capacity, use [`transcode_to_indexed`] instead.
 pub fn to_indexed_bytes(value: &Value) -> Result<Vec<u8>> {
-    encode(value, &[], &[], 0, false)
+    encode(value, &FrameLayout::default(), 0, false)
 }
 
 /// Serialize a semantic [`Value`] as Indexed RTON into `writer`.
@@ -38,6 +39,8 @@ pub fn transcode_to_indexed(bytes: &[u8]) -> Result<Vec<u8>> {
 
 /// Decode the source once and return both its value tree and Indexed RTON bytes.
 /// The same spare capacity limit as [`transcode_to_indexed`] applies.
+/// The returned tree represents the source. See [`Frame::to_indexed`](crate::Frame::to_indexed)
+/// for the signed interpretation of high-bit raw VarInts in the output.
 pub fn decode_and_index(bytes: &[u8]) -> Result<(Value, Vec<u8>)> {
     let frame = crate::Frame::from_bytes(bytes)?;
     let indexed = frame.to_indexed()?;
@@ -46,18 +49,19 @@ pub fn decode_and_index(bytes: &[u8]) -> Result<(Value, Vec<u8>)> {
 
 pub(crate) fn encode(
     value: &Value,
-    capacities: &[usize],
-    styles: &[Style],
-    spare_slots: usize,
-    china: bool,
+    layout: &FrameLayout,
+    remaining_spare_slot_budget: usize,
+    normalize_rtid: bool,
 ) -> Result<Vec<u8>> {
     let mut writer = IndexedRtonWriter {
         bytes: Vec::new(),
         offsets: Default::default(),
-        styles: styles.iter(),
-        china,
-        capacities: capacities.iter(),
-        spare_slots,
+        styles: layout.styles.iter(),
+        normalize_rtid,
+        capacities: layout.capacities.iter(),
+        promoted_raw: &layout.promoted_raw,
+        unsigned_index: 0,
+        remaining_spare_slot_budget,
     };
     writer.write_header()?;
     writer.write_value(value)?;
@@ -68,11 +72,13 @@ pub(crate) fn encode(
 struct IndexedRtonWriter<'a> {
     bytes: Vec<u8>,
     offsets: [HashMap<Cow<'a, str>, u32>; 2],
-    styles: std::slice::Iter<'a, Style>,
-    china: bool,
+    styles: std::slice::Iter<'a, StringStyle>,
+    normalize_rtid: bool,
     // Captured in pre-order and used only while transcoding the exact tree.
     capacities: std::slice::Iter<'a, usize>,
-    spare_slots: usize,
+    promoted_raw: &'a [usize],
+    unsigned_index: usize,
+    remaining_spare_slot_budget: usize,
 }
 
 impl<'a> IndexedRtonWriter<'a> {
@@ -101,37 +107,53 @@ impl<'a> IndexedRtonWriter<'a> {
         Ok(())
     }
 
-    fn write_aux_placeholder(&mut self) -> Result<usize> {
+    // Only unedited frames carry source tag hints. A promoted integer has
+    // the same payload bytes and the signed tag used by the client.
+    fn write_unsigned_tag(&mut self, unsigned: RtonTag, signed: RtonTag) -> Result<()> {
+        let Some((&position, rest)) = self.promoted_raw.split_first() else {
+            return self.write_u8_tag(unsigned);
+        };
+        let promoted = self.unsigned_index == position;
+        self.unsigned_index += 1;
+        if promoted {
+            self.promoted_raw = rest;
+            self.write_u8_tag(signed)
+        } else {
+            self.write_u8_tag(unsigned)
+        }
+    }
+
+    fn reserve_value_end_offset(&mut self) -> Result<usize> {
         let offset = self.bytes.len();
         self.bytes.write_u32::<LittleEndian>(0)?;
         Ok(offset)
     }
 
-    fn write_string(&mut self, text: &'a str, paired: bool) -> Result<Option<usize>> {
+    fn write_string(&mut self, text: &'a str, has_value_end_offset: bool) -> Result<Option<usize>> {
         let wide =
             self.styles.next().copied().unwrap_or_default().wide() || !fits_latin1_string(text);
-        self.write_indexed_string(Cow::Borrowed(text), paired, wide)
+        self.write_indexed_string(Cow::Borrowed(text), has_value_end_offset, wide)
     }
 
     fn write_indexed_string(
         &mut self,
         value: Cow<'a, str>,
-        paired: bool,
+        has_value_end_offset: bool,
         wide: bool,
     ) -> Result<Option<usize>> {
         use RtonTag::*;
         let index = usize::from(wide);
         let offset = self.offsets[index].get(value.as_ref()).copied();
         let latin = !wide;
-        self.write_u8_tag(match (latin, paired, offset.is_some()) {
+        self.write_u8_tag(match (latin, has_value_end_offset, offset.is_some()) {
             (true, false, false) => IndexedLatin1StringDefinition,
             (true, false, true) => IndexedLatin1StringReference,
-            (true, true, false) => IndexedLatin1StringDefinitionWithValueOffset,
-            (true, true, true) => IndexedLatin1StringReferenceWithValueOffset,
+            (true, true, false) => IndexedLatin1StringDefinitionWithValueEndOffset,
+            (true, true, true) => IndexedLatin1StringReferenceWithValueEndOffset,
             (false, false, false) => IndexedUtf32StringDefinition,
             (false, false, true) => IndexedUtf32StringReference,
-            (false, true, false) => IndexedUtf32StringDefinitionWithValueOffset,
-            (false, true, true) => IndexedUtf32StringReferenceWithValueOffset,
+            (false, true, false) => IndexedUtf32StringDefinitionWithValueEndOffset,
+            (false, true, true) => IndexedUtf32StringReferenceWithValueEndOffset,
         })?;
         if let Some(offset) = offset {
             self.bytes.write_u32::<LittleEndian>(offset)?;
@@ -153,45 +175,40 @@ impl<'a> IndexedRtonWriter<'a> {
             }
             self.offsets[index].insert(value, offset);
         }
-        paired.then(|| self.write_aux_placeholder()).transpose()
+        has_value_end_offset
+            .then(|| self.reserve_value_end_offset())
+            .transpose()
     }
 
     fn write_rtid_payload(&mut self, value: &Rtid) -> Result<()> {
+        if self.normalize_rtid && value.is_local_zero_uid() {
+            self.bytes.write_u8(RtidPayloadTag::Null as u8)?;
+            return Ok(());
+        }
+        self.bytes.write_u8(value.payload_tag() as u8)?;
         match value {
-            Rtid::Null => self.bytes.write_u8(0)?,
+            Rtid::Null => {}
             Rtid::Uid {
-                group: 0,
-                id: 0,
-                obj: 0,
-                name: None,
-            } if self.china => {
-                self.bytes.write_u8(0)?;
-            }
-            Rtid::Uid {
-                group,
-                id,
-                obj,
-                name,
+                generation,
+                slot,
+                stamp,
+                table_name,
             } => {
-                if let Some(name) = name {
-                    self.bytes.write_u8(2)?;
-                    write_utf8_string_payload(&mut self.bytes, name)?;
-                } else {
-                    self.bytes.write_u8(1)?;
+                if let Some(table) = table_name {
+                    write_utf8_string_payload(&mut self.bytes, table)?;
                 }
-                self.bytes.write_varint(*group)?;
-                self.bytes.write_varint(*id)?;
-                self.bytes.write_u32::<LittleEndian>(*obj)?;
+                self.bytes.write_varint(*slot)?;
+                self.bytes.write_varint(*generation)?;
+                self.bytes.write_u32::<LittleEndian>(*stamp)?;
             }
-            Rtid::Raw { name, parent } => {
-                self.bytes.write_u8(3)?;
-                let parent = if self.china && parent.is_empty() {
+            Rtid::Alias { alias, table } => {
+                let table = if self.normalize_rtid && table.is_empty() {
                     "."
                 } else {
-                    parent
+                    table
                 };
-                write_utf8_string_payload(&mut self.bytes, parent)?;
-                write_utf8_string_payload(&mut self.bytes, name)?;
+                write_utf8_string_payload(&mut self.bytes, table)?;
+                write_utf8_string_payload(&mut self.bytes, alias)?;
             }
         }
         Ok(())
@@ -211,24 +228,19 @@ impl<'a> IndexedRtonWriter<'a> {
         let capacity = self.capacities.next().copied().unwrap_or(values.len());
         let unused = capacity
             .checked_sub(values.len())
-            .ok_or(Error::ArrayOverflow)?;
-        self.spare_slots = self
-            .spare_slots
+            .ok_or(Error::ArrayCapacityExceeded)?;
+        let capacity = u32::try_from(capacity).map_err(|_| Error::ArrayCapacityOutOfRange)?;
+        self.bytes.write_u32::<LittleEndian>(capacity)?;
+        let table_offset = self.position_u32()?;
+        let end = array_table_end(table_offset, capacity)? as usize;
+        let table_offset = table_offset as usize;
+        self.remaining_spare_slot_budget = self
+            .remaining_spare_slot_budget
             .checked_sub(unused)
-            .ok_or(Error::ArrayOverflow)?;
-        self.bytes.write_u32::<LittleEndian>(
-            u32::try_from(capacity).map_err(|_| Error::ArrayOverflow)?,
-        )?;
-        let table_offset = self.bytes.len();
-        let end = capacity
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|n| n.checked_add(table_offset))
-            .filter(|&n| n < u32::MAX as usize)
-            .ok_or(Error::ArrayOverflow)?;
+            .ok_or(Error::ArraySpareSlotBudgetExceeded)?;
         self.bytes
             .try_reserve(end - table_offset)
-            .map_err(|_| Error::ArrayOverflow)?;
+            .map_err(Error::ArrayAllocationFailed)?;
         self.bytes.resize(end, 0);
 
         for (idx, value) in values.iter().enumerate() {
@@ -246,10 +258,10 @@ impl<'a> IndexedRtonWriter<'a> {
     fn write_object(&mut self, entries: &'a [(String, Value)]) -> Result<()> {
         self.write_u8_tag(RtonTag::IndexedObjectBegin)?;
         for (key, value) in entries {
-            let aux_offset = self.write_string(key, true)?;
+            let value_end_patch_pos = self.write_string(key, true)?;
             self.write_value(value)?;
-            if let Some(aux_offset) = aux_offset {
-                self.patch_u32(aux_offset, self.position_u32()?);
+            if let Some(value_end_patch_pos) = value_end_patch_pos {
+                self.patch_u32(value_end_patch_pos, self.position_u32()?);
             }
         }
         self.write_u8_tag(RtonTag::ObjectEnd)?;
@@ -287,7 +299,7 @@ impl<'a> IndexedRtonWriter<'a> {
                 self.bytes.write_i32::<LittleEndian>(*value)?;
             }
             Value::UInt32(value) | Value::VarIntU32(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::U32)?;
+                self.write_unsigned_tag(RtonTag::U32, RtonTag::I32)?;
                 self.bytes.write_u32::<LittleEndian>(*value)?;
             }
             Value::Int64(value) | Value::VarIntI64(crate::varint::VarInt(value)) => {
@@ -295,7 +307,7 @@ impl<'a> IndexedRtonWriter<'a> {
                 self.bytes.write_i64::<LittleEndian>(*value)?;
             }
             Value::UInt64(value) | Value::VarIntU64(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::U64)?;
+                self.write_unsigned_tag(RtonTag::U64, RtonTag::I64)?;
                 self.bytes.write_u64::<LittleEndian>(*value)?;
             }
             Value::Float(value) => {
@@ -316,16 +328,11 @@ impl<'a> IndexedRtonWriter<'a> {
             }
             Value::BinaryField(field) => {
                 self.write_u8_tag(RtonTag::IndexedBinaryBlob)?;
-                if let Some(description) = &field.description {
-                    if !fits_latin1_string(description) {
-                        return Err(Error::InvalidBinaryBlob(
-                            "Description must be Latin-1".into(),
-                        ));
+                match &field.metadata {
+                    BinaryMetadata::Described { description, .. } => {
+                        self.write_indexed_string(Cow::Borrowed(description), false, false)?;
                     }
-                    self.write_indexed_string(Cow::Borrowed(description), false, false)?;
-                } else {
-                    BinaryField::check_opaque_tag(field.marker)?;
-                    self.bytes.write_u8(field.marker)?;
+                    BinaryMetadata::OpaqueIndexed { tag } => self.bytes.write_u8(*tag)?,
                 }
                 self.write_block_data(&field.data.0)?;
             }

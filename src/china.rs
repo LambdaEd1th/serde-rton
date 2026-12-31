@@ -12,28 +12,30 @@ use crate::{FileVersion, Frame, Result, Rtid, Value};
 /// offset identifies the first incompatible input.
 #[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum Issue {
-    #[error("China RTON requires an implicit standard root at byte 8")]
-    Root,
+    #[error("The China converter requires Standard RTON input")]
+    ExpectedStandardFrame,
+    #[error("The China converter requires an object as the root value")]
+    ExpectedObjectRoot,
     #[error("Wide string at byte {offset} declares {declared} bytes, consumed {actual}")]
-    Length {
+    WideByteLengthMismatch {
         offset: u64,
         declared: u64,
         actual: u64,
     },
     #[error("Array ending at byte {offset} declares {declared} elements, found {actual}")]
-    Array {
+    ArrayCountMismatch {
         offset: u64,
         declared: usize,
         actual: usize,
     },
-    #[error("RTID group {value} exceeds u32 at {path}")]
-    Group { path: String, value: u64 },
-    #[error("RTID id {value} exceeds u32 at {path}")]
-    Id { path: String, value: u64 },
+    #[error("UID slot {value} exceeds u32 at {path}")]
+    UidSlotOutOfRange { path: String, value: u64 },
+    #[error("UID generation {value} exceeds u32 at {path}")]
+    UidGenerationOutOfRange { path: String, value: u64 },
     #[error("The China client can interpret the RTID text at {path} differently")]
     AmbiguousRtid { path: String },
-    #[error("The China JSON reader may treat runtime RTID(:...) syntax as null")]
-    RuntimeRtid,
+    #[error("PvZ2 can read runtime handle syntax as null or an alias")]
+    RuntimeHandleSyntax,
     #[error("Indexed display may stop at an embedded NUL at {path}")]
     EmbeddedNul { path: String },
     #[error("Indexed does not store the standard binary marker at {path}")]
@@ -47,8 +49,8 @@ pub enum Issue {
 pub struct Text {
     /// The same tree produced by deserializing [`Value`] directly.
     pub value: Value,
-    /// At least one parsed value used a runtime colon spelling.
-    pub runtime_rtid: bool,
+    /// A value token used runtime handle syntax, even if it became an alias.
+    pub has_runtime_handle: bool,
 }
 
 impl<'de> Deserialize<'de> for Text {
@@ -58,16 +60,16 @@ impl<'de> Deserialize<'de> for Text {
         let value = crate::value::Input::Text(Some(&runtime)).deserialize(d)?;
         Ok(Self {
             value,
-            runtime_rtid: runtime.get(),
+            has_runtime_handle: runtime.get(),
         })
     }
 }
 
 /// Check numeric representability before writing a newly constructed tree.
-/// No ID or group is truncated.
+/// Neither the UID slot nor its generation is truncated.
 pub fn validate_value(value: &Value) -> std::result::Result<(), Issue> {
     if !matches!(value, Value::Object(_)) {
-        return Err(Issue::Root);
+        return Err(Issue::ExpectedObjectRoot);
     }
     scan(value, &mut Vec::new(), false).map_or(Ok(()), Err)
 }
@@ -89,7 +91,7 @@ pub fn validate_frame(bytes: &[u8]) -> Result<()> {
 }
 
 /// Convert a checked standard frame. Only this opt-in path applies the
-/// client's zero-UID and empty-parent normalizations.
+/// client's zero-UID and empty-table normalizations.
 pub fn transcode_to_indexed(bytes: &[u8]) -> Result<Vec<u8>> {
     let frame = Frame::from_bytes(bytes)?;
     frame.validate_china()?;
@@ -105,7 +107,7 @@ impl Frame {
     /// Validate this standard frame and its RTID widths.
     pub fn validate_china(&self) -> Result<()> {
         if self.version != FileVersion::Standard {
-            return Err(Issue::Root.into());
+            return Err(Issue::ExpectedStandardFrame.into());
         }
         if let Some(issue) = self.china_layout_issue() {
             return Err(issue.clone().into());
@@ -163,31 +165,41 @@ fn scan<'a>(value: &'a Value, steps: &mut Vec<Step<'a>>, warnings: bool) -> Opti
                 steps.pop();
             }
         }
-        Value::Rtid(Rtid::Uid { group, id, .. }) if !warnings => {
-            if *group > u64::from(u32::MAX) {
-                return Some(Issue::Group {
+        Value::Rtid(Rtid::Uid {
+            slot, generation, ..
+        }) if !warnings => {
+            if *slot > u64::from(u32::MAX) {
+                return Some(Issue::UidSlotOutOfRange {
                     path: path(steps),
-                    value: *group,
+                    value: *slot,
                 });
             }
-            if *id > u64::from(u32::MAX) {
-                return Some(Issue::Id {
+            if *generation > u64::from(u32::MAX) {
+                return Some(Issue::UidGenerationOutOfRange {
                     path: path(steps),
-                    value: *id,
+                    value: *generation,
                 });
             }
         }
-        Value::Rtid(Rtid::Raw { name, parent })
+        Value::Rtid(Rtid::Uid {
+            table_name: Some(table),
+            ..
+        }) if warnings && table.is_empty() => {
+            return Some(Issue::AmbiguousRtid { path: path(steps) });
+        }
+        Value::Rtid(Rtid::Alias { alias, table })
             if warnings
-                && (parent.is_empty()
-                    || name.starts_with(|c: char| c.is_ascii_digit() || c == ':')) =>
+                && (table.is_empty()
+                    || alias.starts_with(|c: char| c.is_ascii_digit() || c == ':')) =>
         {
             return Some(Issue::AmbiguousRtid { path: path(steps) });
         }
         Value::String(s) if warnings && s.contains('\0') => {
             return Some(Issue::EmbeddedNul { path: path(steps) });
         }
-        Value::BinaryField(b) if warnings && b.marker != 0 && b.description.is_some() => {
+        Value::BinaryField(b)
+            if warnings && b.standard_marker().is_some_and(|marker| marker != 0) =>
+        {
             return Some(Issue::BinaryMarker { path: path(steps) });
         }
         _ => {}

@@ -51,15 +51,17 @@ pub enum RtonTag {
     U64 = 0x46,
     U64Zero = 0x47,
 
-    RawVarInt32 = 0x24,
-    ZigZagVarInt32 = 0x25,
+    /// Raw bits from the signed i32 writer. No ZigZag transformation.
+    I32RawVarInt = 0x24,
+    I32ZigZagVarInt = 0x25,
     /// Unsigned varint (adaptive in PvZ2's dedicated unsigned writer).
-    UnsignedVarInt32 = 0x28,
+    U32VarInt = 0x28,
 
-    RawVarInt64 = 0x44,
-    ZigZagVarInt64 = 0x45,
-    /// Unsigned varint alt (adaptive in PvZ2's dedicated unsigned writer).
-    UnsignedVarInt64 = 0x48,
+    /// Raw bits from the signed i64 writer. No ZigZag transformation.
+    I64RawVarInt = 0x44,
+    I64ZigZagVarInt = 0x45,
+    /// Unsigned varint (adaptive in PvZ2's dedicated unsigned writer).
+    U64VarInt = 0x48,
 
     F32 = 0x22,
     F32Zero = 0x23,
@@ -68,16 +70,16 @@ pub enum RtonTag {
 
     /// Direct Latin-1 / single-byte string.
     StringLatin1Direct = 0x81,
-    /// Direct UTF-8 string.
-    StringUtf8Direct = 0x82,
+    /// Direct wide string. Writers emit UTF-8. The China converter also accepts paired surrogate units.
+    StringWideDirect = 0x82,
     /// Interned Latin-1 / single-byte string definition.
     StringLatin1Definition = 0x90,
     /// Reference to a previous [`RtonTag::StringLatin1Definition`].
     StringLatin1Reference = 0x91,
-    /// Interned UTF-8 string definition.
-    StringUtf8Definition = 0x92,
-    /// Reference to a previous [`RtonTag::StringUtf8Definition`].
-    StringUtf8Reference = 0x93,
+    /// Interned wide string definition, using the same units as `StringWideDirect`.
+    StringWideDefinition = 0x92,
+    /// Reference to a previous [`RtonTag::StringWideDefinition`].
+    StringWideReference = 0x93,
 
     BinaryBlob = 0x87,
 
@@ -89,7 +91,7 @@ pub enum RtonTag {
 
     /// Array capacity marker.
     ///
-    /// Both encodings can end before the declared capacity.
+    /// Generic readers allow spare slots. The China converter requires an exact count.
     ArrayCapacity = 0xfd,
 
     /// Array end marker for both encodings.
@@ -100,11 +102,7 @@ pub enum RtonTag {
 
     // ---- Indexed RTON tags (0xB0–0xBC) -----------------------------------
     //
-    // PvZ2 emits these tags exclusively when building the indexed layout
-    // (sub_1024e7b5c → sub_1024e7d18 → sub_1024eb604), triggered during
-    // resource/package loading (mResourceManager->Init → sub_1024e2b48).
-    // They are NOT used by the main JSON→RTON writer and do not appear in
-    // standard .rton distribution files — they are a runtime memory format.
+    // The client adds offsets when loading Standard RTON for runtime access.
     /// Indexed Latin-1 / single-byte string definition.
     ///
     /// Payload: `u32 byte_len_including_nul`, then Latin-1 bytes including the
@@ -129,23 +127,23 @@ pub enum RtonTag {
 
     /// Indexed Latin-1 / single-byte string definition with value-end offset tracking.
     ///
-    /// Payload is B0 plus an extra trailing `u32`.
-    IndexedLatin1StringDefinitionWithValueOffset = 0xB4,
+    /// B0 plus the absolute `u32` offset immediately after the associated value.
+    IndexedLatin1StringDefinitionWithValueEndOffset = 0xB4,
 
     /// Indexed Latin-1 / single-byte string reference with value-end offset tracking.
     ///
-    /// Payload is B1 plus an extra trailing `u32`.
-    IndexedLatin1StringReferenceWithValueOffset = 0xB5,
+    /// B1 plus the absolute `u32` offset immediately after the associated value.
+    IndexedLatin1StringReferenceWithValueEndOffset = 0xB5,
 
     /// Indexed UTF-32 string definition with value-end offset tracking.
     ///
-    /// Payload is B2 plus an extra trailing `u32`.
-    IndexedUtf32StringDefinitionWithValueOffset = 0xB6,
+    /// B2 plus the absolute `u32` offset immediately after the associated value.
+    IndexedUtf32StringDefinitionWithValueEndOffset = 0xB6,
 
     /// Indexed UTF-32 string reference with value-end offset tracking.
     ///
-    /// Payload is B3 plus an extra trailing `u32`.
-    IndexedUtf32StringReferenceWithValueOffset = 0xB7,
+    /// B3 plus the absolute `u32` offset immediately after the associated value.
+    IndexedUtf32StringReferenceWithValueEndOffset = 0xB7,
 
     /// Indexed object start, including the explicit root at byte 8.
     IndexedObjectBegin = 0xB8,
@@ -156,11 +154,7 @@ pub enum RtonTag {
     /// The last used slot points past `0xFE`. Unused slots are zero.
     IndexedArrayBegin = 0xB9,
 
-    /// Indexed RTID / RTID-zero.
-    ///
-    /// ⚠ Previously misnamed `StrNativeX3` (inherited from Sen's reference
-    /// implementation).  Hopper decompilation of sub_1024eb604 confirms
-    /// this tag encodes RTID values, not strings.
+    /// Indexed RtDb object reference, including the null subtag.
     IndexedRtid = 0xBA,
 
     /// Indexed binary blob.
@@ -178,10 +172,10 @@ pub enum RtonTag {
 pub enum RtidPayloadTag {
     /// RTID zero / null.
     Null = 0x00,
-    /// Numeric RTID without a name payload.
-    UidWithoutName = 0x01,
-    /// Numeric RTID with a UTF-8 name payload.
-    UidWithName = 0x02,
-    /// Raw `name@parent` RTID payload.
-    RawString = 0x03,
+    /// Numeric UID with no table name field.
+    UidWithoutTableName = 0x01,
+    /// Numeric UID with a UTF-8 table name field.
+    UidWithTableName = 0x02,
+    /// `alias@table` in text, table then alias on the wire.
+    Alias = 0x03,
 }

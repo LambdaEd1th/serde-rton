@@ -6,6 +6,17 @@ use crate::{
     tags::{FILE_HEADER, INDEXED_FILE_VERSION, STANDARD_FILE_VERSION},
 };
 
+/// The capacity includes unused slots. A final offset points just past the
+/// mandatory array terminator, which must also fit the frame address space.
+pub(crate) fn array_table_end(start: u32, capacity: u32) -> Result<u32> {
+    capacity
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(4))
+        .and_then(|size| start.checked_add(size))
+        .filter(|&end| end < u32::MAX)
+        .ok_or(Error::ArrayOffsetTableTooLarge)
+}
+
 /// Binary encoding declared by the eight-byte RTON header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileVersion {
@@ -57,11 +68,11 @@ impl FileVersion {
             Self::Standard => matches!(
                 tag,
                 StringLatin1Direct
-                    | StringUtf8Direct
+                    | StringWideDirect
                     | StringLatin1Definition
                     | StringLatin1Reference
-                    | StringUtf8Definition
-                    | StringUtf8Reference
+                    | StringWideDefinition
+                    | StringWideReference
             ),
             Self::Indexed => matches!(
                 tag,
@@ -69,10 +80,10 @@ impl FileVersion {
                     | IndexedLatin1StringReference
                     | IndexedUtf32StringDefinition
                     | IndexedUtf32StringReference
-                    | IndexedLatin1StringDefinitionWithValueOffset
-                    | IndexedLatin1StringReferenceWithValueOffset
-                    | IndexedUtf32StringDefinitionWithValueOffset
-                    | IndexedUtf32StringReferenceWithValueOffset
+                    | IndexedLatin1StringDefinitionWithValueEndOffset
+                    | IndexedLatin1StringReferenceWithValueEndOffset
+                    | IndexedUtf32StringDefinitionWithValueEndOffset
+                    | IndexedUtf32StringReferenceWithValueEndOffset
             ),
         }
     }
@@ -85,7 +96,7 @@ impl FileVersion {
 pub struct Frame {
     pub(crate) version: FileVersion,
     pub(crate) value: Value,
-    pub(crate) layout: Layout,
+    pub(crate) layout: FrameLayout,
     source_len: usize,
 }
 
@@ -117,20 +128,16 @@ impl Frame {
     }
 
     /// Convert the original frame to Indexed RTON, including spare array slots.
+    /// Raw signed VarInts retain their bits and signed destination type, even
+    /// when the editable tree exposes a high-bit payload as an unsigned value.
     pub fn to_indexed(&self) -> Result<Vec<u8>> {
         self.encode_indexed(false)
     }
 
-    pub(crate) fn encode_indexed(&self, china: bool) -> Result<Vec<u8>> {
+    pub(crate) fn encode_indexed(&self, normalize_rtid: bool) -> Result<Vec<u8>> {
         // Bound the number of unused offsets declared by a small frame.
         let spare = self.source_len.max(64 * 1024 * 1024) / 4;
-        crate::ser::indexed::encode(
-            &self.value,
-            &self.layout.capacities,
-            &self.layout.styles,
-            spare,
-            china,
-        )
+        crate::ser::indexed::encode(&self.value, &self.layout, spare, normalize_rtid)
     }
 
     /// Write current array lengths and canonical UTF-8. Reuse string forms
@@ -138,7 +145,7 @@ impl Frame {
     pub fn encode_edited(&self, edited: &Value, target: FileVersion) -> Result<Vec<u8>> {
         let mut styles = Vec::new();
         if !self.layout.styles.is_empty() {
-            align(
+            align_string_styles(
                 &self.value,
                 edited,
                 &mut self.layout.styles.iter(),
@@ -147,22 +154,34 @@ impl Frame {
         }
         match target {
             FileVersion::Standard => crate::ser::encode_edited(edited, styles),
-            FileVersion::Indexed => crate::ser::indexed::encode(edited, &[], &styles, 0, false),
+            FileVersion::Indexed => crate::ser::indexed::encode(
+                edited,
+                &FrameLayout {
+                    styles,
+                    ..Default::default()
+                },
+                0,
+                false,
+            ),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct Layout {
+pub(crate) struct FrameLayout {
     pub capacities: Vec<usize>,
     pub issue: Option<Issue>,
     // Preorder includes object keys, excludes RTID and binary subfields.
-    pub styles: Vec<Style>,
-    count: usize,
+    pub styles: Vec<StringStyle>,
+    string_count: usize,
+    // The permissive tree exposes high-bit raw VarInts as unsigned. Keep
+    // only their ordinals among u32/u64 values for exact frame conversion.
+    unsigned_count: usize,
+    pub promoted_raw: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Style {
+pub(crate) enum StringStyle {
     #[default]
     Auto,
     Direct,
@@ -171,56 +190,76 @@ pub(crate) enum Style {
     Asterisk,
 }
 
-impl Style {
+impl StringStyle {
     pub fn wide(self) -> bool {
         matches!(self, Self::Wide | Self::DirectWide)
     }
 }
 
-impl Layout {
+impl FrameLayout {
+    pub fn record_promoted_raw(&mut self) {
+        self.promoted_raw.push(self.unsigned_count);
+        self.unsigned_count += 1;
+    }
+
     pub fn record(&mut self, tag: RtonTag) {
         use RtonTag::*;
         let style = match tag {
-            StringLatin1Direct => Style::Direct,
-            StringUtf8Direct => Style::DirectWide,
-            StringAsterisk => Style::Asterisk,
-            StringUtf8Definition
-            | StringUtf8Reference
+            U32 | U32Zero | U32VarInt | U64 | U64Zero | U64VarInt => {
+                self.unsigned_count += 1;
+                return;
+            }
+            StringLatin1Direct => StringStyle::Direct,
+            StringWideDirect => StringStyle::DirectWide,
+            StringAsterisk => StringStyle::Asterisk,
+            StringWideDefinition
+            | StringWideReference
             | IndexedUtf32StringDefinition
             | IndexedUtf32StringReference
-            | IndexedUtf32StringDefinitionWithValueOffset
-            | IndexedUtf32StringReferenceWithValueOffset => Style::Wide,
+            | IndexedUtf32StringDefinitionWithValueEndOffset
+            | IndexedUtf32StringReferenceWithValueEndOffset => StringStyle::Wide,
             StringLatin1Definition
             | StringLatin1Reference
             | IndexedLatin1StringDefinition
             | IndexedLatin1StringReference
-            | IndexedLatin1StringDefinitionWithValueOffset
-            | IndexedLatin1StringReferenceWithValueOffset => Style::Auto,
+            | IndexedLatin1StringDefinitionWithValueEndOffset
+            | IndexedLatin1StringReferenceWithValueEndOffset => StringStyle::Auto,
             _ => return,
         };
         self.string(style);
     }
 
-    fn string(&mut self, style: Style) {
+    fn string(&mut self, style: StringStyle) {
         // Common single-table frames don't need to allocate any style data.
-        if style != Style::Auto {
-            self.styles.resize(self.count, Style::Auto);
+        if style != StringStyle::Auto {
+            self.styles.resize(self.string_count, StringStyle::Auto);
             self.styles.push(style);
         }
-        self.count += 1;
+        self.string_count += 1;
     }
 }
 
-fn slots(value: &Value) -> usize {
+fn string_slot_count(value: &Value) -> usize {
     match value {
-        Value::Object(fields) => fields.len() + fields.iter().map(|(_, v)| slots(v)).sum::<usize>(),
-        Value::Array(items) => items.iter().map(slots).sum(),
+        Value::Object(fields) => {
+            fields.len()
+                + fields
+                    .iter()
+                    .map(|(_, v)| string_slot_count(v))
+                    .sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(string_slot_count).sum(),
         Value::String(_) => 1,
         _ => 0,
     }
 }
 
-fn align(old: &Value, new: &Value, source: &mut std::slice::Iter<'_, Style>, out: &mut Vec<Style>) {
+fn align_string_styles(
+    old: &Value,
+    new: &Value,
+    source: &mut std::slice::Iter<'_, StringStyle>,
+    out: &mut Vec<StringStyle>,
+) {
     if source.len() == 0 {
         return;
     }
@@ -233,7 +272,7 @@ fn align(old: &Value, new: &Value, source: &mut std::slice::Iter<'_, Style>, out
                     break;
                 }
                 out.push(source.next().copied().unwrap_or_default());
-                align(before, after, source, out);
+                align_string_styles(before, after, source, out);
             }
         }
         (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
@@ -241,7 +280,7 @@ fn align(old: &Value, new: &Value, source: &mut std::slice::Iter<'_, Style>, out
                 if source.len() == 0 {
                     break;
                 }
-                align(before, after, source, out);
+                align_string_styles(before, after, source, out);
             }
         }
         (Value::String(a), Value::String(b)) if a == b => {
@@ -250,11 +289,11 @@ fn align(old: &Value, new: &Value, source: &mut std::slice::Iter<'_, Style>, out
         _ => {
             // A splice or changed key sequence invalidates positional hints
             // inside this subtree. Its siblings can still use theirs.
-            if let Some(n) = slots(old).checked_sub(1) {
+            if let Some(n) = string_slot_count(old).checked_sub(1) {
                 source.nth(n);
             }
             if source.len() != 0 {
-                out.resize(out.len() + slots(new), Style::Auto);
+                out.resize(out.len() + string_slot_count(new), StringStyle::Auto);
             }
         }
     }

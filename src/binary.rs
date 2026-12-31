@@ -39,67 +39,102 @@ impl Serialize for BinaryBlob {
 /// A block that cannot be reconstructed from its bytes alone.
 ///
 /// Its editable extension `$BINARY("0102", 2, 0, "696D67")` stores the raw
-/// bytes, length, standard marker and Latin-1 description (here `img`) in hex.
-/// The last argument is `null` for an unrecognized Indexed description tag.
+/// bytes and Latin-1 description (here `img`) as hex. Length and Standard
+/// marker are decimal. For an opaque Indexed block the third argument is
+/// the description tag and the fourth is `null`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BinaryField {
-    /// Standard marker, or the original Indexed tag when `description` is absent.
-    pub(crate) marker: u8,
-    /// Text stored separately from the payload. An empty description is valid.
-    pub(crate) description: Option<String>,
+    pub(crate) metadata: BinaryMetadata,
     /// Actual bytes, independent of the description.
     pub data: BinaryBlob,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BinaryMetadata {
+    Described {
+        standard_marker: u8,
+        description: String,
+    },
+    OpaqueIndexed {
+        tag: u8,
+    },
 }
 
 impl BinaryField {
     /// Build a standard block. Indexed can encode its description and bytes
     /// but has no place for a nonzero standard marker.
-    pub fn new(marker: u8, description: String, data: BinaryBlob) -> Result<Self, Error> {
+    pub fn new(standard_marker: u8, description: String, data: BinaryBlob) -> Result<Self, Error> {
         if description.chars().any(|c| c as u32 > 255) {
             return Err(Error::InvalidBinaryBlob(
                 "Description must be Latin-1".into(),
             ));
         }
         Ok(Self {
-            marker,
-            description: Some(description),
+            metadata: BinaryMetadata::Described {
+                standard_marker,
+                description,
+            },
             data,
         })
     }
 
-    /// Standard marker, or the Indexed subtag for an opaque block.
-    pub fn marker(&self) -> u8 {
-        self.marker
+    /// Preserve an unknown Indexed description tag and its raw data.
+    pub fn opaque_indexed(tag: u8, data: BinaryBlob) -> Result<Self, Error> {
+        if matches!(
+            RtonTag::try_from(tag),
+            Ok(RtonTag::IndexedLatin1StringDefinition | RtonTag::IndexedLatin1StringReference)
+        ) {
+            return Err(Error::InvalidBinaryBlob(
+                "Indexed description required".into(),
+            ));
+        }
+        Ok(Self {
+            metadata: BinaryMetadata::OpaqueIndexed { tag },
+            data,
+        })
     }
 
-    /// Original Latin-1 description. Unknown Indexed subtags have none.
+    /// Marker for Standard output. Described Indexed blocks default to zero.
+    pub fn standard_marker(&self) -> Option<u8> {
+        match self.metadata {
+            BinaryMetadata::Described {
+                standard_marker, ..
+            } => Some(standard_marker),
+            BinaryMetadata::OpaqueIndexed { .. } => None,
+        }
+    }
+
+    /// Unknown Indexed subtag, present only for opaque blocks.
+    pub fn opaque_indexed_tag(&self) -> Option<u8> {
+        match self.metadata {
+            BinaryMetadata::OpaqueIndexed { tag } => Some(tag),
+            BinaryMetadata::Described { .. } => None,
+        }
+    }
+
+    /// Latin-1 description, including empty strings. Opaque blocks have none.
     pub fn description(&self) -> Option<&str> {
-        self.description.as_deref()
+        match &self.metadata {
+            BinaryMetadata::Described { description, .. } => Some(description),
+            BinaryMetadata::OpaqueIndexed { .. } => None,
+        }
     }
 
     pub(crate) fn is_canonical(&self) -> bool {
-        let Some(text) = &self.description else {
+        let BinaryMetadata::Described {
+            standard_marker: 0,
+            description: text,
+        } = &self.metadata
+        else {
             return false;
         };
-        self.marker == 0
-            && self.data.0.len().checked_mul(2) == Some(text.len())
+        self.data.0.len().checked_mul(2) == Some(text.len())
             && self
                 .data
                 .0
                 .iter()
                 .zip(text.as_bytes().as_chunks::<2>().0)
                 .all(|(&b, &pair)| pair == digits(b))
-    }
-
-    pub(crate) fn check_opaque_tag(marker: u8) -> Result<(), Error> {
-        if marker == RtonTag::IndexedLatin1StringDefinition as u8
-            || marker == RtonTag::IndexedLatin1StringReference as u8
-        {
-            return Err(Error::InvalidBinaryBlob(
-                "Indexed description required".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -108,12 +143,16 @@ impl Serialize for BinaryField {
         if serializer.is_human_readable() {
             return serializer.collect_str(self);
         }
-        let description = self.description.as_ref().ok_or_else(|| {
-            serde::ser::Error::custom(
-                "Unknown Indexed binary tag cannot be written as standard RTON",
-            )
-        })?;
-        serializer.serialize_newtype_struct(FIELD, &(self.marker, description, &self.data))
+        let BinaryMetadata::Described {
+            standard_marker,
+            description,
+        } = &self.metadata
+        else {
+            return Err(serde::ser::Error::custom(
+                "Unknown Indexed binary tag cannot be written as Standard RTON",
+            ));
+        };
+        serializer.serialize_newtype_struct(FIELD, &(standard_marker, description, &self.data))
     }
 }
 
@@ -163,23 +202,17 @@ impl FromStr for BinaryField {
             .get_or_init(|| Regex::new(r#"^\$BINARY\("([0-9a-fA-F]*)",\s*([0-9]+),\s*([0-9]+),\s*(?:"([0-9a-fA-F]*)"|null)\)$"#))
             .as_ref().map_err(|e| Error::Regex(e.clone()))?
             .captures(s).ok_or_else(|| Error::InvalidBinaryBlob("Expected extended $BINARY field".into()))?;
-        let marker = caps[3].parse()?;
-        let description = if let Some(text) = caps.get(4) {
-            Some(
-                decode_hex(text.as_str())?
-                    .into_iter()
-                    .map(char::from)
-                    .collect(),
-            )
+        let code = caps[3].parse()?;
+        let data = parse_payload(&caps)?;
+        if let Some(text) = caps.get(4) {
+            let description = decode_hex(text.as_str())?
+                .into_iter()
+                .map(char::from)
+                .collect();
+            Self::new(code, description, data)
         } else {
-            Self::check_opaque_tag(marker)?;
-            None
-        };
-        Ok(Self {
-            marker,
-            description,
-            data: parse_payload(&caps)?,
-        })
+            Self::opaque_indexed(code, data)
+        }
     }
 }
 
@@ -203,15 +236,18 @@ impl fmt::Display for BinaryBlob {
 impl fmt::Display for BinaryField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.data.write_prefix(f)?;
-        write!(f, ", {}, ", self.marker)?;
-        if let Some(description) = &self.description {
-            write!(f, "\"")?;
-            for c in description.chars() {
-                write!(f, "{:02X}", u8::try_from(c).map_err(|_| fmt::Error)?)?;
+        match &self.metadata {
+            BinaryMetadata::Described {
+                standard_marker,
+                description,
+            } => {
+                write!(f, ", {standard_marker}, \"")?;
+                for c in description.chars() {
+                    write!(f, "{:02X}", u8::try_from(c).map_err(|_| fmt::Error)?)?;
+                }
+                write!(f, "\")")
             }
-            write!(f, "\")")
-        } else {
-            write!(f, "null)")
+            BinaryMetadata::OpaqueIndexed { tag } => write!(f, ", {tag}, null)"),
         }
     }
 }

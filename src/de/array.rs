@@ -5,7 +5,7 @@ use integer_encoding::VarIntReader;
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 
 use super::Deserializer;
-use crate::{Error, Result, RtonTag};
+use crate::{Error, Result, RtonTag, frame::array_table_end};
 
 struct Array<'a, 'de, R> {
     de: &'a mut Deserializer<'de, R>,
@@ -26,19 +26,23 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         }
         let (capacity, offsets) = if indexed {
             let capacity = self.reader.read_u32::<LittleEndian>()?;
-            let count = capacity
-                .checked_add(1)
-                .ok_or_else(|| Error::Message("Indexed array capacity overflow".into()))?;
-            // Read the table incrementally so a truncated frame only allocates
-            // space for the entries actually present.
-            let mut offsets = Vec::with_capacity(count.min(1024) as usize);
-            for _ in 0..count {
-                offsets.push(self.reader.read_u32::<LittleEndian>()?);
+            array_table_end(self.frame_position()?, capacity)?;
+            let count = capacity as usize + 1;
+            // Grow incrementally so a short frame cannot trigger a full-table allocation.
+            let mut offsets = Vec::new();
+            while offsets.len() < count {
+                let batch = (count - offsets.len()).min(1024);
+                offsets
+                    .try_reserve(batch)
+                    .map_err(Error::ArrayAllocationFailed)?;
+                for _ in 0..batch {
+                    offsets.push(self.reader.read_u32::<LittleEndian>()?);
+                }
             }
             (capacity as usize, Some(offsets))
         } else {
             let capacity = usize::try_from(self.reader.read_varint::<u64>()?)
-                .map_err(|_| Error::ArrayOverflow)?;
+                .map_err(|_| Error::ArrayCapacityOutOfRange)?;
             (capacity, None)
         };
         if let Some(layout) = &mut self.layout {
@@ -91,11 +95,12 @@ impl<R: Read + Seek> Array<'_, '_, R> {
             });
         }
         if self.consumed != self.capacity {
-            self.de.record_issue(|offset| crate::china::Issue::Array {
-                offset,
-                declared: self.capacity,
-                actual: self.consumed,
-            })?;
+            self.de
+                .record_issue(|offset| crate::china::Issue::ArrayCountMismatch {
+                    offset,
+                    declared: self.capacity,
+                    actual: self.consumed,
+                })?;
         }
         // Both encodings terminate even a full or empty array. The final used
         // Indexed offset points just past this array's own terminator.

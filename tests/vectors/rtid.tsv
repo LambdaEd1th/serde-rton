@@ -1,6 +1,6 @@
 case	text_from_client_format	binary_body
-raw	RTID(Leaf@Book)	030404426f6f6b04044c656166
-local	RTID(Leaf@.)	0301012e04044c656166
-noname	RTID(12.34.0000abcd@.)	01220ccdab0000
-named	RTID(12.34.0000abcd@Book)	020404426f6f6b220ccdab0000
+alias	RTID(Leaf@Book)	030404426f6f6b04044c656166
+local-alias	RTID(Leaf@.)	0301012e04044c656166
+uid-without-table	RTID(12.34.0000abcd@.)	01220ccdab0000
+uid-with-table	RTID(12.34.0000abcd@Book)	020404426f6f6b220ccdab0000
 null	RTID(0)	00

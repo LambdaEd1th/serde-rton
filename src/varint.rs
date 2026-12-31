@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize, Serializer};
 ///
 /// Without this wrapper, the standard serializer chooses between fixed-width
 /// tags and VarInt tags adaptively. `VarInt<T>` requests the VarInt
-/// path explicitly for supported integer types.
+/// path explicitly for supported integer types. Signed values force ZigZag
+/// (`0x25` or `0x45`), unsigned values use `0x28` or `0x48`. The raw signed
+/// tags `0x24` and `0x44` are selected by the adaptive writer.
 ///
 /// ```
 /// use serde::Serialize;
@@ -64,19 +66,8 @@ impl Serialize for VarInt<u64> {
     }
 }
 
-// ============================================================================
-// DirectStr — force direct string encoding (0x81/0x82) without interning
-//
-// PvZ2 uses direct strings when `arg3 == 0` in the Latin-1/UTF-8 writer
-// helpers (`sub_1024e76bc` / `sub_1024e77cc`).  Wrap a `&str` or `String`
-// in `DirectStr` to skip the interning cache and emit tag 0x81 or 0x82.
-// ============================================================================
-
-/// Wrapper that forces direct string encoding (tags 0x81/0x82).
-///
-/// By default the RTON serializer interns all strings (tags 0x90–0x93).
-/// Wrap with `DirectStr` to emit a direct string instead — matching PvZ2's
-/// `arg3 == 0` code path.
+/// Force the direct string encoding (`0x81` or `0x82`), skipping both
+/// Standard string tables. The default writer interns strings instead.
 ///
 /// # Example
 ///

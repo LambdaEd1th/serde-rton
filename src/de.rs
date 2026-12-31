@@ -9,7 +9,7 @@ pub(crate) mod rtid;
 mod wide;
 
 use crate::china::Issue;
-use crate::frame::Layout;
+use crate::frame::FrameLayout;
 pub use wide::preview_wide_string;
 use wide::read_wide_string;
 
@@ -34,14 +34,14 @@ use crate::{BinaryBlob, BinaryField, FileVersion};
 pub struct Deserializer<'de, R> {
     reader: R,
     standard_latin1_strings_by_index: Vec<String>,
-    standard_utf8_strings_by_index: Vec<String>,
+    standard_wide_strings_by_index: Vec<String>,
     indexed_latin1_strings_by_offset: HashMap<u32, String>,
     indexed_utf32_strings_by_offset: HashMap<u32, String>,
     is_root: bool,
     version: FileVersion,
     pending_tag: Option<u8>,
     frame_start: u64,
-    layout: Option<Layout>,
+    layout: Option<FrameLayout>,
     phantom: std::marker::PhantomData<&'de ()>,
 }
 
@@ -54,7 +54,7 @@ impl<'de, R: Read> Deserializer<'de, R> {
         Deserializer {
             reader,
             standard_latin1_strings_by_index: Vec::new(),
-            standard_utf8_strings_by_index: Vec::new(),
+            standard_wide_strings_by_index: Vec::new(),
             indexed_latin1_strings_by_offset: HashMap::new(),
             indexed_utf32_strings_by_offset: HashMap::new(),
             is_root: true,
@@ -145,14 +145,14 @@ pub fn from_reader<R: Read + Seek, T: DeserializeOwned>(reader: R) -> Result<T> 
 pub(crate) fn read_frame<R: Read + Seek, T: DeserializeOwned>(
     mut reader: R,
     capture_layout: bool,
-) -> Result<(T, FileVersion, Layout)> {
+) -> Result<(T, FileVersion, FrameLayout)> {
     let start = reader.stream_position()?;
     let mut header = [0; 8];
     reader.read_exact(&mut header)?;
     let version = FileVersion::from_header(&header)?;
     let mut de = Deserializer::new(reader);
     de.frame_start = start;
-    de.layout = capture_layout.then(Layout::default);
+    de.layout = capture_layout.then(FrameLayout::default);
     de.version = version;
     let value = T::deserialize(&mut de)?;
     validate_footer(&mut de.reader)?;
@@ -176,7 +176,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         let declared: u64 = self.reader.read_varint()?;
         let (text, actual) = read_wide_string(&mut self.reader, count)?;
         if declared != actual {
-            self.record_issue(|end| Issue::Length {
+            self.record_issue(|end| Issue::WideByteLengthMismatch {
                 offset: end + 1 - actual,
                 declared,
                 actual,
@@ -209,7 +209,10 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             .ok_or_else(|| Error::Message("Indexed RTON offset exceeds u32".into()))
     }
 
-    fn read_indexed_latin1_string_definition(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_latin1_string_definition(
+        &mut self,
+        has_value_end_offset: bool,
+    ) -> Result<String> {
         let len = self.reader.read_u32::<LittleEndian>()?;
         let data_offset = self.frame_position()?;
         let mut s = read_latin1_chars_by_count(&mut self.reader, u64::from(len))?;
@@ -219,35 +222,38 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         self.indexed_latin1_strings_by_offset
             .insert(data_offset, s.clone());
 
-        if paired {
-            let _aux_offset = self.reader.read_u32::<LittleEndian>()?;
+        if has_value_end_offset {
+            let _value_end_offset = self.reader.read_u32::<LittleEndian>()?;
         }
 
         Ok(s)
     }
 
-    fn read_indexed_latin1_string_reference(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_latin1_string_reference(
+        &mut self,
+        has_value_end_offset: bool,
+    ) -> Result<String> {
         let offset = self.reader.read_u32::<LittleEndian>()?;
         let s = self
             .indexed_latin1_strings_by_offset
             .get(&offset)
-            .ok_or(Error::RefIndexOutOfBounds)?
+            .ok_or(Error::UnknownStringOffset { offset })?
             .clone();
 
-        if paired {
-            let _aux_offset = self.reader.read_u32::<LittleEndian>()?;
+        if has_value_end_offset {
+            let _value_end_offset = self.reader.read_u32::<LittleEndian>()?;
         }
 
         Ok(s)
     }
 
-    fn read_indexed_utf32_string_definition(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_utf32_string_definition(
+        &mut self,
+        has_value_end_offset: bool,
+    ) -> Result<String> {
         let byte_len = self.reader.read_u32::<LittleEndian>()?;
         if byte_len % 4 != 0 {
-            return Err(Error::StringLengthMismatch {
-                expected: byte_len as u64,
-                actual: (byte_len / 4 * 4) as u64,
-            });
+            return Err(Error::InvalidUtf32ByteLength { byte_len });
         }
 
         let data_offset = self.frame_position()?;
@@ -267,54 +273,60 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         self.indexed_utf32_strings_by_offset
             .insert(data_offset, s.clone());
 
-        if paired {
-            let _aux_offset = self.reader.read_u32::<LittleEndian>()?;
+        if has_value_end_offset {
+            let _value_end_offset = self.reader.read_u32::<LittleEndian>()?;
         }
 
         Ok(s)
     }
 
-    fn read_indexed_utf32_string_reference(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_utf32_string_reference(
+        &mut self,
+        has_value_end_offset: bool,
+    ) -> Result<String> {
         let offset = self.reader.read_u32::<LittleEndian>()?;
         let s = self
             .indexed_utf32_strings_by_offset
             .get(&offset)
-            .ok_or(Error::RefIndexOutOfBounds)?
+            .ok_or(Error::UnknownStringOffset { offset })?
             .clone();
 
-        if paired {
-            let _aux_offset = self.reader.read_u32::<LittleEndian>()?;
+        if has_value_end_offset {
+            let _value_end_offset = self.reader.read_u32::<LittleEndian>()?;
         }
 
         Ok(s)
     }
 
     fn read_blob(&mut self, indexed: bool) -> Result<BinaryField> {
-        let marker = self.reader.read_u8()?;
-        let (marker, description, len) = if indexed {
-            let (marker, description) = match RtonTag::try_from(marker) {
-                Ok(RtonTag::IndexedLatin1StringDefinition) => {
-                    (0, Some(self.read_indexed_latin1_string_definition(false)?))
-                }
-                Ok(RtonTag::IndexedLatin1StringReference) => {
-                    (0, Some(self.read_indexed_latin1_string_reference(false)?))
-                }
-                _ => (marker, None),
+        use crate::binary::BinaryMetadata;
+        let code = self.reader.read_u8()?;
+        let (metadata, len) = if indexed {
+            let metadata = match RtonTag::try_from(code) {
+                Ok(RtonTag::IndexedLatin1StringDefinition) => BinaryMetadata::Described {
+                    standard_marker: 0,
+                    description: self.read_indexed_latin1_string_definition(false)?,
+                },
+                Ok(RtonTag::IndexedLatin1StringReference) => BinaryMetadata::Described {
+                    standard_marker: 0,
+                    description: self.read_indexed_latin1_string_reference(false)?,
+                },
+                _ => BinaryMetadata::OpaqueIndexed { tag: code },
             };
-            (
-                marker,
-                description,
-                u64::from(self.reader.read_u32::<LittleEndian>()?),
-            )
+            (metadata, u64::from(self.reader.read_u32::<LittleEndian>()?))
         } else {
             let description = read_latin1_string_payload(&mut self.reader)?;
-            (marker, Some(description), self.reader.read_varint::<u64>()?)
+            (
+                BinaryMetadata::Described {
+                    standard_marker: code,
+                    description,
+                },
+                self.reader.read_varint::<u64>()?,
+            )
         };
-        let data = BinaryBlob(read_payload(&mut self.reader, len)?);
         Ok(BinaryField {
-            marker,
-            description,
-            data,
+            metadata,
+            data: BinaryBlob(read_payload(&mut self.reader, len)?),
         })
     }
 }
@@ -362,26 +374,32 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             RtonTag::I64 => visitor.visit_i64(read_primitive!(self.reader, read_i64)),
             RtonTag::U64 => visitor.visit_u64(read_primitive!(self.reader, read_u64)),
 
-            RtonTag::RawVarInt32 => {
+            RtonTag::I32RawVarInt => {
                 let value = self.reader.read_varint::<u32>()?;
                 if let Ok(value) = i32::try_from(value) {
                     visitor.visit_i32(value)
                 } else {
+                    if let Some(layout) = &mut self.layout {
+                        layout.record_promoted_raw();
+                    }
                     visitor.visit_u32(value)
                 }
             }
-            RtonTag::UnsignedVarInt32 => visitor.visit_u32(self.reader.read_varint::<u32>()?),
-            RtonTag::RawVarInt64 => {
+            RtonTag::U32VarInt => visitor.visit_u32(self.reader.read_varint::<u32>()?),
+            RtonTag::I64RawVarInt => {
                 let value = self.reader.read_varint::<u64>()?;
                 if let Ok(value) = i64::try_from(value) {
                     visitor.visit_i64(value)
                 } else {
+                    if let Some(layout) = &mut self.layout {
+                        layout.record_promoted_raw();
+                    }
                     visitor.visit_u64(value)
                 }
             }
-            RtonTag::UnsignedVarInt64 => visitor.visit_u64(self.reader.read_varint::<u64>()?),
-            RtonTag::ZigZagVarInt32 => visitor.visit_i32(self.reader.read_varint::<i32>()?),
-            RtonTag::ZigZagVarInt64 => visitor.visit_i64(self.reader.read_varint::<i64>()?),
+            RtonTag::U64VarInt => visitor.visit_u64(self.reader.read_varint::<u64>()?),
+            RtonTag::I32ZigZagVarInt => visitor.visit_i32(self.reader.read_varint::<i32>()?),
+            RtonTag::I64ZigZagVarInt => visitor.visit_i64(self.reader.read_varint::<i64>()?),
 
             RtonTag::F32 => visitor.visit_f32(read_primitive!(self.reader, read_f32)),
             RtonTag::F32Zero => visitor.visit_f32(0.0),
@@ -396,32 +414,27 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 self.standard_latin1_strings_by_index.push(s.clone());
                 visitor.visit_string(s)
             }
-            RtonTag::StringLatin1Reference => {
-                let idx: u64 = self.reader.read_varint()?;
-                let s = self
-                    .standard_latin1_strings_by_index
-                    .get(idx as usize)
-                    .ok_or(Error::RefIndexOutOfBounds)?
-                    .clone();
-                visitor.visit_string(s)
+            RtonTag::StringLatin1Reference | RtonTag::StringWideReference => {
+                let table = if tag == RtonTag::StringLatin1Reference {
+                    &self.standard_latin1_strings_by_index
+                } else {
+                    &self.standard_wide_strings_by_index
+                };
+                let index: u64 = self.reader.read_varint()?;
+                let text = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| table.get(i))
+                    .ok_or(Error::UnknownStringIndex { index })?;
+                visitor.visit_string(text.clone())
             }
 
-            RtonTag::StringUtf8Direct => {
+            RtonTag::StringWideDirect => {
                 let s = self.read_wide()?;
                 visitor.visit_string(s)
             }
-            RtonTag::StringUtf8Definition => {
+            RtonTag::StringWideDefinition => {
                 let s = self.read_wide()?;
-                self.standard_utf8_strings_by_index.push(s.clone());
-                visitor.visit_string(s)
-            }
-            RtonTag::StringUtf8Reference => {
-                let idx: u64 = self.reader.read_varint()?;
-                let s = self
-                    .standard_utf8_strings_by_index
-                    .get(idx as usize)
-                    .ok_or(Error::RefIndexOutOfBounds)?
-                    .clone();
+                self.standard_wide_strings_by_index.push(s.clone());
                 visitor.visit_string(s)
             }
 
@@ -465,19 +478,19 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 let s = self.read_indexed_utf32_string_reference(false)?;
                 visitor.visit_string(s)
             }
-            RtonTag::IndexedLatin1StringDefinitionWithValueOffset => {
+            RtonTag::IndexedLatin1StringDefinitionWithValueEndOffset => {
                 let s = self.read_indexed_latin1_string_definition(true)?;
                 visitor.visit_string(s)
             }
-            RtonTag::IndexedLatin1StringReferenceWithValueOffset => {
+            RtonTag::IndexedLatin1StringReferenceWithValueEndOffset => {
                 let s = self.read_indexed_latin1_string_reference(true)?;
                 visitor.visit_string(s)
             }
-            RtonTag::IndexedUtf32StringDefinitionWithValueOffset => {
+            RtonTag::IndexedUtf32StringDefinitionWithValueEndOffset => {
                 let s = self.read_indexed_utf32_string_definition(true)?;
                 visitor.visit_string(s)
             }
-            RtonTag::IndexedUtf32StringReferenceWithValueOffset => {
+            RtonTag::IndexedUtf32StringReferenceWithValueEndOffset => {
                 let s = self.read_indexed_utf32_string_reference(true)?;
                 visitor.visit_string(s)
             }

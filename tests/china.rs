@@ -55,7 +55,7 @@ fn matches_china_converter_and_distinguishes_invalid_framing_from_regional_limit
         } else {
             let client = frame(b"RTON\x01\0\x01\0", expected);
             assert_eq!(actual.unwrap(), client, "{name}");
-            if !matches!(name, "wire/zero-uid" | "wire/parent-empty") {
+            if !matches!(name, "wire/zero-uid" | "wire/empty-table") {
                 assert_eq!(indexed, client, "{name}");
             }
             assert_eq!(transcode_to_indexed(&client).unwrap(), client, "{name}");
@@ -69,6 +69,9 @@ fn raw_block_data_survives_independent_descriptions_markers_and_text() {
         for marker in [0, 1, 0xff] {
             let block =
                 BinaryField::new(marker, description.into(), BinaryBlob(vec![1, 2])).unwrap();
+            assert_eq!(block.standard_marker(), Some(marker));
+            assert_eq!(block.opaque_indexed_tag(), None);
+            assert_eq!(block.description(), Some(description));
             let tree = if marker == 0 && description == "0102" {
                 object(Value::Binary(block.data))
             } else {
@@ -132,6 +135,14 @@ fn opaque_indexed_blocks_never_invent_a_description() {
         "b8b4020000006b001c000000bbcc02000000aabbff",
     );
     let tree = from_bytes::<Value>(&source).unwrap();
+    let field = BinaryField::opaque_indexed(0xcc, BinaryBlob(vec![0xaa, 0xbb])).unwrap();
+    assert_eq!(field.standard_marker(), None);
+    assert_eq!(field.opaque_indexed_tag(), Some(0xcc));
+    assert_eq!(field.description(), None);
+    assert_eq!(tree, object(Value::BinaryField(Box::new(field))));
+    for tag in [0xb0, 0xb1] {
+        assert!(BinaryField::opaque_indexed(tag, BinaryBlob(vec![])).is_err());
+    }
     assert_eq!(to_indexed_bytes(&tree).unwrap(), source);
     assert!(to_bytes(&tree).is_err());
     let label = serde_json::to_string(&tree).unwrap();
@@ -199,7 +210,7 @@ fn option_handles_all_null_tags_and_does_not_consume_the_next_value() {
 #[test]
 fn china_checks_both_uid_components_without_truncating_the_generic_form() {
     let limit = u64::from(u32::MAX);
-    for (group, id) in [
+    for (slot, generation) in [
         (limit, limit),
         (limit + 1, 1),
         (0, limit + 1),
@@ -210,10 +221,10 @@ fn china_checks_both_uid_components_without_truncating_the_generic_form() {
             (
                 "dup".into(),
                 Value::Array(vec![Value::Rtid(Rtid::Uid {
-                    name: Some("Book".into()),
-                    group,
-                    id,
-                    obj: u32::MAX,
+                    table_name: Some("Book".into()),
+                    slot,
+                    generation,
+                    stamp: u32::MAX,
                 })]),
             ),
         ]);
@@ -223,13 +234,13 @@ fn china_checks_both_uid_components_without_truncating_the_generic_form() {
         assert_eq!(from_bytes::<Value>(&runtime).unwrap(), tree);
         let result = china::transcode_to_indexed(&source);
         let path = "$[\"dup\"]#2[0]".to_owned();
-        if group > limit {
+        if slot > limit {
             assert!(
-                matches!(result, Err(Error::China(Issue::Group {value, path:p})) if value == group && p == path)
+                matches!(result, Err(Error::China(Issue::UidSlotOutOfRange {value, path:p})) if value == slot && p == path)
             );
-        } else if id > limit {
+        } else if generation > limit {
             assert!(
-                matches!(result, Err(Error::China(Issue::Id {value, path:p})) if value == id && p == path)
+                matches!(result, Err(Error::China(Issue::UidGenerationOutOfRange {value, path:p})) if value == generation && p == path)
             );
         } else {
             assert_eq!(result.unwrap(), runtime);
@@ -245,19 +256,19 @@ fn china_diagnostics_leave_nested_text_values_unchanged() {
     }"#;
     let plain: Value = serde_json::from_str(text).unwrap();
     let checked: china::Text = serde_json::from_str(text).unwrap();
-    assert!(checked.runtime_rtid);
+    assert!(checked.has_runtime_handle);
     assert_eq!(checked.value, plain);
     let yaml = yaml_serde::to_string(&plain).unwrap();
     let checked: china::Text = yaml_serde::from_str(&yaml).unwrap();
-    assert!(!checked.runtime_rtid);
+    assert!(checked.has_runtime_handle);
     assert_eq!(checked.value, plain);
 }
 
 #[test]
-fn syntax_advisories_do_not_change_raw_names_or_runtime_identifiers() {
-    for name in ["RTID(1Hero@Book)", "RTID(Leaf@)"] {
+fn syntax_advisories_preserve_ambiguous_aliases_and_flag_runtime_handles() {
+    for name in ["RTID(1Hero@Book)", "RTID(Leaf@)", "RTID(12.34.0000abcd@)"] {
         let doc: china::Text = serde_json::from_value(serde_json::json!({"id":name})).unwrap();
-        assert!(!doc.runtime_rtid);
+        assert!(!doc.has_runtime_handle);
         assert!(matches!(
             china::first_warning(&doc.value),
             Some(Issue::AmbiguousRtid { .. })
@@ -267,19 +278,11 @@ fn syntax_advisories_do_not_change_raw_names_or_runtime_identifiers() {
     }
     let raw = r#"{"k":"RTID(\u003a1.2)"}"#;
     let doc: china::Text = serde_json::from_str(raw).unwrap();
-    assert!(doc.runtime_rtid);
-    assert_eq!(
-        doc.value,
-        object(Value::Rtid(Rtid::Uid {
-            group: 2,
-            id: 1,
-            obj: 0,
-            name: None
-        }))
-    );
+    assert!(doc.has_runtime_handle);
+    assert_eq!(doc.value, object(Value::Rtid(Rtid::Null)));
     let ordinary: china::Text =
         serde_json::from_str(r#"{"RTID(:1.2)":"literal RTID(:1.2)"}"#).unwrap();
-    assert!(!ordinary.runtime_rtid);
+    assert!(!ordinary.has_runtime_handle);
     assert!(china::diagnostic(&ordinary.value).is_none());
 }
 
@@ -288,7 +291,7 @@ fn reports_framing_problems_at_the_actual_byte_offsets() {
     for (body, expected) in [
         (
             "90016b920101e4b8adff",
-            Issue::Length {
+            Issue::WideByteLengthMismatch {
                 offset: 14,
                 declared: 1,
                 actual: 3,
@@ -296,7 +299,7 @@ fn reports_framing_problems_at_the_actual_byte_offsets() {
         ),
         (
             "90016b86fd0186fd0201fefeff",
-            Issue::Array {
+            Issue::ArrayCountMismatch {
                 offset: 18,
                 declared: 2,
                 actual: 1,
@@ -387,4 +390,17 @@ fn editing_a_sibling_does_not_merge_tables_or_shift_hints_after_a_splice() {
         output,
         standard("90016b86fd02900161900162fe92010141910290017a01ff")
     );
+}
+
+#[test]
+fn the_checked_profile_distinguishes_the_frame_version_from_the_root_type() {
+    assert_eq!(
+        china::validate_value(&Value::Array(Vec::new())),
+        Err(Issue::ExpectedObjectRoot)
+    );
+    let bytes = to_indexed_bytes(&object(Value::Bool(true))).unwrap();
+    assert!(matches!(
+        china::validate_frame(&bytes),
+        Err(Error::China(Issue::ExpectedStandardFrame))
+    ));
 }

@@ -1,5 +1,6 @@
 //! Private typed Serde payloads. RTID kinds 0..=3 and block tags 0x87/0xbb
 //! are disjoint, so neither names nor descriptions need a text round trip.
+use crate::binary::BinaryMetadata;
 use std::fmt;
 
 use crate::{BinaryBlob, BinaryField, Error, Result, Rtid, RtidPayloadTag as Kind, RtonTag, Value};
@@ -16,29 +17,30 @@ impl<'de> SeqAccess<'de> for BlockFields {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
-        if self.index == 2 && self.field.description.is_none() {
-            self.index = 3; // Opaque Indexed block.
-        }
         let index = self.index;
         self.index += 1;
-        let result: Result<_> = match index {
-            0 => {
-                let tag = if self.field.description.is_some() {
-                    RtonTag::BinaryBlob
-                } else {
-                    RtonTag::IndexedBinaryBlob
+        let result: Result<_> = match (index, &mut self.field.metadata) {
+            (0, metadata) => {
+                let tag = match metadata {
+                    BinaryMetadata::Described { .. } => RtonTag::BinaryBlob,
+                    BinaryMetadata::OpaqueIndexed { .. } => RtonTag::IndexedBinaryBlob,
                 };
                 seed.deserialize((tag as u8).into_deserializer())
             }
-            1 => seed.deserialize(self.field.marker.into_deserializer()),
-            2 => seed.deserialize(
-                self.field
-                    .description
-                    .take()
-                    .unwrap_or_default()
-                    .into_deserializer(),
-            ),
-            3 => seed.deserialize(std::mem::take(&mut self.field.data.0).into_deserializer()),
+            (
+                1,
+                BinaryMetadata::Described {
+                    standard_marker: code,
+                    ..
+                }
+                | BinaryMetadata::OpaqueIndexed { tag: code },
+            ) => seed.deserialize((*code).into_deserializer()),
+            (2, BinaryMetadata::Described { description, .. }) => {
+                seed.deserialize(std::mem::take(description).into_deserializer())
+            }
+            (2, BinaryMetadata::OpaqueIndexed { .. }) | (3, BinaryMetadata::Described { .. }) => {
+                seed.deserialize(std::mem::take(&mut self.field.data.0).into_deserializer())
+            }
             _ => return Ok(None),
         };
         result.map(Some)
@@ -73,34 +75,31 @@ pub(crate) fn decode<'de, D: de::Deserializer<'de>>(
 
             let byte: u8 = field(&mut seq)?;
             if byte == RtonTag::BinaryBlob as u8 || byte == RtonTag::IndexedBinaryBlob as u8 {
-                let marker = field(&mut seq)?;
-                let description = if byte == RtonTag::BinaryBlob as u8 {
-                    Some(field(&mut seq)?)
+                let code = field(&mut seq)?;
+                let block = if byte == RtonTag::BinaryBlob as u8 {
+                    BinaryField::new(code, field(&mut seq)?, BinaryBlob(field(&mut seq)?))
                 } else {
-                    None
-                };
-                return Ok(Value::BinaryField(Box::new(BinaryField {
-                    marker,
-                    description,
-                    data: BinaryBlob(field(&mut seq)?),
-                })));
+                    BinaryField::opaque_indexed(code, BinaryBlob(field(&mut seq)?))
+                }
+                .map_err(de::Error::custom)?;
+                return Ok(Value::BinaryField(Box::new(block)));
             }
             let kind = Kind::try_from(byte).map_err(|_| de::Error::custom("invalid RTID kind"))?;
             Ok(Value::Rtid(match kind {
                 Kind::Null => Rtid::Null,
-                Kind::RawString => Rtid::Raw {
-                    parent: field(&mut seq)?,
-                    name: field(&mut seq)?,
+                Kind::Alias => Rtid::Alias {
+                    table: field(&mut seq)?,
+                    alias: field(&mut seq)?,
                 },
-                Kind::UidWithoutName | Kind::UidWithName => Rtid::Uid {
-                    name: if kind == Kind::UidWithName {
+                Kind::UidWithoutTableName | Kind::UidWithTableName => Rtid::Uid {
+                    table_name: if kind == Kind::UidWithTableName {
                         Some(field(&mut seq)?)
                     } else {
                         None
                     },
-                    group: field(&mut seq)?,
-                    id: field(&mut seq)?,
-                    obj: field(&mut seq)?,
+                    slot: field(&mut seq)?,
+                    generation: field(&mut seq)?,
+                    stamp: field(&mut seq)?,
                 },
             }))
         }

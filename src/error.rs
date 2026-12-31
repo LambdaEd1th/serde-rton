@@ -30,20 +30,23 @@ pub enum Error {
     #[error("Invalid RTON Footer")]
     InvalidFooter,
 
-    #[error("Reference index out of bounds")]
-    RefIndexOutOfBounds,
+    #[error("No Standard string at table index {index}")]
+    UnknownStringIndex { index: u64 },
+
+    #[error("No Indexed string at frame offset {offset:#x}")]
+    UnknownStringOffset { offset: u32 },
 
     #[error("RTON arrays require a known length in advance")]
     UnknownLength,
 
-    #[error("Unknown Identifier Byte: {0:#04x}")]
+    #[error("Unknown RTON tag: {0:#04x}")]
     UnknownTag(u8),
 
     #[error("Expected a string key at byte {offset}, found tag {tag:#04x}")]
     InvalidKey { offset: u64, tag: u8 },
 
-    #[error("Unknown RTID sub-identifier: {0:#04x}")]
-    UnknownRtidSubId(u8),
+    #[error("Unknown RTID payload tag: {0:#04x}")]
+    UnknownRtidPayloadTag(u8),
 
     #[error("Expected array end marker 0xfe")]
     ArrayEndMismatch,
@@ -54,8 +57,17 @@ pub enum Error {
     #[error("Invalid UTF-8 start byte: {0:#02x}")]
     InvalidUtf8StartByte(u8),
 
-    #[error("Game Crash: Array overflowed declared capacity")]
-    ArrayOverflow,
+    #[error("Array capacity does not fit the target representation")]
+    ArrayCapacityOutOfRange,
+
+    #[error("Indexed array offset table exceeds the frame address range")]
+    ArrayOffsetTableTooLarge,
+
+    #[error("Indexed array exceeds the remaining budget for unused offsets")]
+    ArraySpareSlotBudgetExceeded,
+
+    #[error("Cannot allocate the Indexed array offset table")]
+    ArrayAllocationFailed(#[source] std::collections::TryReserveError),
 
     #[error("Array exceeded declared capacity")]
     ArrayCapacityExceeded,
@@ -70,8 +82,8 @@ pub enum Error {
     #[error("Invalid BinaryBlob format: {0}")]
     InvalidBinaryBlob(String),
 
-    #[error("String length mismatch: expected {expected} bytes, got {actual} bytes")]
-    StringLengthMismatch { expected: u64, actual: u64 },
+    #[error("UTF-32 byte length {byte_len} is not a multiple of four")]
+    InvalidUtf32ByteLength { byte_len: u32 },
 
     #[error("Decryption required but no key provided")]
     MissingKey,

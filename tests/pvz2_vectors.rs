@@ -124,7 +124,7 @@ fn reads_terminated_arrays_with_spare_capacity_and_nested_offsets() {
 }
 
 #[test]
-fn raw_ids_put_the_parent_first_on_the_wire() {
+fn aliases_put_the_table_first_on_the_wire() {
     for row in include_str!("vectors/rtid.tsv").lines().skip(1).take(2) {
         let mut fields = row.split('\t').skip(1);
         let text = fields.next().unwrap();
@@ -202,9 +202,9 @@ fn value_preserves_duplicates_and_handles_large_integers_without_truncation() {
             ),
             (
                 "id".into(),
-                Value::Rtid(Rtid::Raw {
-                    name: "a.b.c".into(),
-                    parent: "Box".into()
+                Value::Rtid(Rtid::Alias {
+                    alias: "a.b.c".into(),
+                    table: "Box".into()
                 })
             )
         ])
@@ -212,17 +212,15 @@ fn value_preserves_duplicates_and_handles_large_integers_without_truncation() {
     assert_eq!(serde_json::to_string(&tree).unwrap(), json);
     assert!(matches!(
         "RTID(a.b.c@Box)".parse::<Rtid>(),
-        Ok(Rtid::Raw { .. })
+        Ok(Rtid::Alias { .. })
     ));
-    assert!(matches!(
+    assert_eq!(
         Rtid::from_pvz2_str("RTID(:12.34@99)").unwrap(),
-        Rtid::Uid {
-            id: 12,
-            group: 34,
-            obj: 99,
-            name: None
+        Rtid::Alias {
+            alias: ":12.34".into(),
+            table: "99".into()
         }
-    ));
+    );
 }
 
 #[test]
@@ -277,20 +275,20 @@ fn binary_strings_keep_literal_block_syntax_while_text_imports_the_payload() {
 }
 
 #[test]
-fn binary_subtags_disambiguate_literal_strings_and_raw_ids() {
+fn binary_subtags_disambiguate_literal_strings_and_aliases() {
     use serde_rton::Rtid;
     #[derive(serde::Deserialize)]
     struct Record {
         k: Rtid,
     }
-    let raw = Rtid::Raw {
-        name: "1.2.3".into(),
-        parent: "Book".into(),
+    let alias = Rtid::Alias {
+        alias: "1.2.3".into(),
+        table: "Book".into(),
     };
-    let value = object(Value::Rtid(raw.clone()));
+    let value = object(Value::Rtid(alias.clone()));
     for data in [to_bytes(&value).unwrap(), to_indexed_bytes(&value).unwrap()] {
         assert_eq!(from_bytes::<Value>(&data).unwrap(), value);
-        assert_eq!(from_bytes::<Record>(&data).unwrap().k, raw);
+        assert_eq!(from_bytes::<Record>(&data).unwrap().k, alias);
     }
     let literal = object(Value::String("RTID(1.2.3@Book)".into()));
     assert_eq!(
@@ -334,7 +332,7 @@ fn excessive_unused_capacity_does_not_require_allocating_the_offset_table() {
     );
     assert!(matches!(
         serde_rton::transcode_to_indexed(&tiny),
-        Err(serde_rton::Error::ArrayOverflow)
+        Err(serde_rton::Error::ArraySpareSlotBudgetExceeded)
     ));
 }
 
@@ -378,20 +376,15 @@ fn typed_and_generic_ids_share_the_client_text_convention() {
     }
 
     let uid = Rtid::Uid {
-        id: 12,
-        group: 34,
-        obj: 0xabcd,
-        name: None,
+        generation: 12,
+        slot: 34,
+        stamp: 0xabcd,
+        table_name: None,
     };
     let label = "RTID(12.34.0000abcd@.)";
     assert_eq!(uid.to_string(), label);
-    assert_eq!(uid.to_pvz2_string(), label);
     assert_eq!(label.parse::<Rtid>().unwrap(), uid);
-    assert_eq!(uid.to_runtime_string(), "RTID(:12.34@43981)");
-    assert_eq!(
-        Rtid::from_runtime_str(&uid.to_runtime_string()).unwrap(),
-        uid
-    );
+    assert!(label.parse::<serde_rton::RuntimeHandle>().is_err());
     let json = format!("\"{label}\"");
     assert_eq!(
         serde_json::from_str::<Value>(&json).unwrap(),
@@ -511,9 +504,9 @@ fn map_writers_only_emit_string_keys() {
 
     assert!(to_bytes(&Entry(Rtid::Null)).is_err());
     assert!(
-        to_bytes(&Entry(Rtid::Raw {
-            name: "Leaf".into(),
-            parent: "Book".into()
+        to_bytes(&Entry(Rtid::Alias {
+            alias: "Leaf".into(),
+            table: "Book".into()
         }))
         .is_err()
     );
@@ -543,4 +536,158 @@ fn incomplete_blob_text_remains_editable() {
     let text = r#""$BINARY(\"FF\", 1)""#;
     let value: Value = serde_json::from_str(text).unwrap();
     assert_eq!(value, Value::Binary(BinaryBlob(vec![255])));
+}
+
+#[test]
+fn indexed_conversion_matches_both_clients_for_all_varint_families() {
+    for row in include_str!("vectors/varint-edges.tsv").lines().skip(1) {
+        let (plain, expected) = row.split_once('\t').unwrap();
+        let original = standard(&hex(plain));
+        let expected = indexed(&hex(expected));
+        assert_eq!(
+            serde_rton::transcode_to_indexed(&original).unwrap(),
+            expected,
+            "{plain}"
+        );
+        assert_eq!(
+            serde_rton::china::transcode_to_indexed(&original).unwrap(),
+            expected,
+            "{plain}"
+        );
+    }
+}
+
+#[test]
+fn unsigned_editor_values_keep_raw_signed_tags_only_on_original_frame_conversion() {
+    // Include true unsigned fields, zero tags, nesting and duplicate bit patterns.
+    let data = standard(&hex(concat!(
+        "86fd07",
+        "27",
+        "4801",
+        "28ffffffff0f",
+        "86fd02",
+        "24ffffffff0f",
+        "47fe",
+        "46ffffffffffffffff",
+        "44ffffffffffffffffff01",
+        "26ffffffff",
+        "fe"
+    )));
+    let frame = serde_rton::Frame::from_bytes(&data).unwrap();
+    let tree = from_bytes::<Value>(&data).unwrap();
+    assert_eq!(frame.value(), &tree);
+    let Value::Object(fields) = &tree else {
+        unreachable!()
+    };
+    let Value::Array(values) = &fields[0].1 else {
+        unreachable!()
+    };
+    assert_eq!(
+        values[3],
+        Value::Array(vec![Value::UInt32(u32::MAX), Value::UInt64(0)])
+    );
+    assert_eq!(values[5], Value::UInt64(u64::MAX));
+    let indexed = frame.to_indexed().unwrap();
+    let Value::Object(fields) = from_bytes::<Value>(&indexed).unwrap() else {
+        unreachable!()
+    };
+    let Value::Array(values) = &fields[0].1 else {
+        unreachable!()
+    };
+    assert_eq!(values[2], Value::UInt32(u32::MAX));
+    assert_eq!(
+        values[3],
+        Value::Array(vec![Value::Int32(-1), Value::UInt64(0)])
+    );
+    assert_eq!(values[4], Value::UInt64(u64::MAX));
+    assert_eq!(values[5], Value::Int64(-1));
+    assert_eq!(values[6], Value::UInt32(u32::MAX));
+    let edited = object(Value::Array(vec![Value::UInt64(u64::MAX); 7]));
+    assert_eq!(
+        frame
+            .encode_edited(&edited, serde_rton::FileVersion::Indexed)
+            .unwrap(),
+        to_indexed_bytes(&edited).unwrap()
+    );
+}
+
+#[test]
+fn indexed_member_offsets_point_immediately_past_each_value() {
+    for row in include_str!("vectors/value-end-offsets.tsv")
+        .lines()
+        .skip(1)
+    {
+        let mut fields = row.split('\t');
+        let name = fields.next().unwrap();
+        let plain = hex(fields.next().unwrap());
+        let expected = hex(fields.next().unwrap());
+        assert_eq!(
+            serde_rton::transcode_to_indexed(&plain).unwrap(),
+            expected,
+            "{name}"
+        );
+        assert_eq!(
+            from_bytes::<Value>(&expected).unwrap(),
+            from_bytes::<Value>(&plain).unwrap()
+        );
+    }
+}
+
+#[test]
+fn reports_reference_coordinates_and_payload_errors_precisely() {
+    use serde_rton::Error;
+    for tag in [0x91, 0x93] {
+        assert!(matches!(
+            from_bytes::<Value>(&standard(&[tag, 7])),
+            Err(Error::UnknownStringIndex { index: 7 })
+        ));
+    }
+    for tag in [0xb1, 0xb3] {
+        assert!(matches!(
+            from_bytes::<Value>(&indexed(&[tag, 0x34, 0x12, 0, 0])),
+            Err(Error::UnknownStringOffset { offset: 0x1234 })
+        ));
+    }
+    assert!(matches!(
+        from_bytes::<Value>(&indexed(&[0xb2, 5, 0, 0, 0])),
+        Err(Error::InvalidUtf32ByteLength { byte_len: 5 })
+    ));
+    assert!(matches!(
+        from_bytes::<Value>(&standard(&[0x83, 0x7f])),
+        Err(Error::UnknownRtidPayloadTag(0x7f))
+    ));
+    assert!(matches!(
+        from_bytes::<Value>(&indexed(&[0xb9, 0xfd, 255, 255, 255, 255])),
+        Err(Error::ArrayOffsetTableTooLarge)
+    ));
+}
+
+#[test]
+fn offset_table_limits_are_distinct_from_the_spare_slot_budget() {
+    use serde_rton::{Error, transcode_to_indexed};
+    // 2^30 slots already require more than 4 GiB when the last offset is included.
+    let source = standard(&hex("86fd8080808004fe"));
+    assert!(matches!(
+        transcode_to_indexed(&source),
+        Err(Error::ArrayOffsetTableTooLarge)
+    ));
+    let target = indexed(&hex("b9fd00000040"));
+    assert!(matches!(
+        from_bytes::<Value>(&target),
+        Err(Error::ArrayOffsetTableTooLarge)
+    ));
+    // 2^32 slots cannot be stored in the capacity field itself.
+    let source = standard(&hex("86fd8080808010fe"));
+    assert!(matches!(
+        transcode_to_indexed(&source),
+        Err(Error::ArrayCapacityOutOfRange)
+    ));
+}
+
+#[test]
+fn indexed_offset_tables_can_span_multiple_read_batches() {
+    let value = object(Value::Array(vec![Value::Bool(true); 2048]));
+    let bytes = to_indexed_bytes(&value).unwrap();
+    assert_eq!(from_bytes::<Value>(&bytes).unwrap(), value);
+    assert_eq!(serde_rton::transcode_to_indexed(&bytes).unwrap(), bytes);
 }

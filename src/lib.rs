@@ -81,7 +81,7 @@ pub mod varint;
 pub use binary::{BinaryBlob, BinaryField};
 pub use error::{Error, Result};
 pub use frame::{FileVersion, Frame};
-pub use rtid::Rtid;
+pub use rtid::{Rtid, RuntimeHandle};
 pub use tags::{RtidPayloadTag, RtonTag};
 pub use value::Value;
 pub use varint::{DirectStr, VarInt};
@@ -99,7 +99,6 @@ mod tests {
     use crate::tags::{FILE_FOOTER, FILE_HEADER, INDEXED_FILE_VERSION, STANDARD_FILE_VERSION};
     use serde::{Deserialize, Serialize};
     use std::io::Cursor;
-    use std::str::FromStr;
 
     #[derive(Serialize)]
     struct VarIntU32(u32);
@@ -191,9 +190,13 @@ mod tests {
         }
     }
 
-    fn push_indexed_latin1_def(bytes: &mut Vec<u8>, value: &str, paired: bool) -> u32 {
-        bytes.push(if paired {
-            RtonTag::IndexedLatin1StringDefinitionWithValueOffset as u8
+    fn push_indexed_latin1_def(
+        bytes: &mut Vec<u8>,
+        value: &str,
+        has_value_end_offset: bool,
+    ) -> u32 {
+        bytes.push(if has_value_end_offset {
+            RtonTag::IndexedLatin1StringDefinitionWithValueEndOffset as u8
         } else {
             RtonTag::IndexedLatin1StringDefinition as u8
         });
@@ -204,27 +207,27 @@ mod tests {
             bytes.push(ch as u8);
         }
         bytes.push(0);
-        if paired {
+        if has_value_end_offset {
             push_u32(bytes, 0);
         }
         data_offset
     }
 
-    fn push_indexed_latin1_ref(bytes: &mut Vec<u8>, offset: u32, paired: bool) {
-        bytes.push(if paired {
-            RtonTag::IndexedLatin1StringReferenceWithValueOffset as u8
+    fn push_indexed_latin1_ref(bytes: &mut Vec<u8>, offset: u32, has_value_end_offset: bool) {
+        bytes.push(if has_value_end_offset {
+            RtonTag::IndexedLatin1StringReferenceWithValueEndOffset as u8
         } else {
             RtonTag::IndexedLatin1StringReference as u8
         });
         push_u32(bytes, offset);
-        if paired {
+        if has_value_end_offset {
             push_u32(bytes, 0);
         }
     }
 
-    fn push_indexed_utf32_def(bytes: &mut Vec<u8>, value: &str, paired: bool) -> u32 {
-        bytes.push(if paired {
-            RtonTag::IndexedUtf32StringDefinitionWithValueOffset as u8
+    fn push_indexed_utf32_def(bytes: &mut Vec<u8>, value: &str, has_value_end_offset: bool) -> u32 {
+        bytes.push(if has_value_end_offset {
+            RtonTag::IndexedUtf32StringDefinitionWithValueEndOffset as u8
         } else {
             RtonTag::IndexedUtf32StringDefinition as u8
         });
@@ -234,20 +237,20 @@ mod tests {
             push_u32(bytes, ch as u32);
         }
         push_u32(bytes, 0);
-        if paired {
+        if has_value_end_offset {
             push_u32(bytes, 0);
         }
         data_offset
     }
 
-    fn push_indexed_utf32_ref(bytes: &mut Vec<u8>, offset: u32, paired: bool) {
-        bytes.push(if paired {
-            RtonTag::IndexedUtf32StringReferenceWithValueOffset as u8
+    fn push_indexed_utf32_ref(bytes: &mut Vec<u8>, offset: u32, has_value_end_offset: bool) {
+        bytes.push(if has_value_end_offset {
+            RtonTag::IndexedUtf32StringReferenceWithValueEndOffset as u8
         } else {
             RtonTag::IndexedUtf32StringReference as u8
         });
         push_u32(bytes, offset);
-        if paired {
+        if has_value_end_offset {
             push_u32(bytes, 0);
         }
     }
@@ -281,10 +284,10 @@ mod tests {
         let original = Value::Object(vec![(
             "a".to_string(),
             Value::Rtid(Rtid::Uid {
-                group: 0x2,
-                id: 0x1,
-                obj: 0x00000003,
-                name: Some("sheet".to_string()),
+                slot: 0x2,
+                generation: 0x1,
+                stamp: 0x00000003,
+                table_name: Some("sheet".to_string()),
             }),
         )]);
 
@@ -293,85 +296,46 @@ mod tests {
     }
 
     #[test]
-    fn test_rtid_raw_round_trip() {
+    fn test_rtid_alias_round_trip() {
         let original = Value::Object(vec![(
             "a".to_string(),
-            Value::Rtid(Rtid::Raw {
-                name: "name".to_string(),
-                parent: "parent".to_string(),
+            Value::Rtid(Rtid::Alias {
+                alias: "Leaf".to_string(),
+                table: "Book".to_string(),
             }),
         )]);
 
-        let decoded = round_trip(&original).expect("RTID raw round-trip failed");
+        let decoded = round_trip(&original).expect("RTID alias round-trip failed");
         assert_eq!(original, decoded);
     }
 
     #[test]
-    fn test_rtid_colon_format_parsing() {
-        // Hopper: PvZ2 RtIdProtocol emits colon-prefixed RTID strings
-        // in runtime protocol messages.  Verify we can parse all variants.
-
-        // :%d.%d — decimal id.group only (obj=0, no name)
-        let r = Rtid::from_str("RTID(:123.456)").expect("colon short parse");
-        assert_eq!(
-            r,
-            Rtid::Uid {
-                id: 123,
-                group: 456,
-                obj: 0,
-                name: None,
-            }
-        );
-
-        // :%d.%d@%d — decimal id.group@obj
-        let r = Rtid::from_str("RTID(:789.012@345)").expect("colon no-name parse");
-        assert_eq!(
-            r,
-            Rtid::Uid {
-                id: 789,
-                group: 12,
-                obj: 345,
-                name: None,
-            }
-        );
-
-        assert_eq!(r.to_runtime_string(), "RTID(:789.12@345)");
-        assert_eq!(r.to_string(), "RTID(789.12.00000159@.)");
-    }
-
-    #[test]
-    fn raw_names_are_never_guessed_to_be_hexadecimal_uids() {
-        for name in ["a.b.c", "1a.2b.0000000c", ":1.2.0000000a"] {
-            let text = format!("RTID({name}@Book)");
-            let raw = Rtid::Raw {
-                name: name.into(),
-                parent: "Book".into(),
+    fn editable_aliases_are_not_guessed_to_be_hexadecimal_uids() {
+        for alias in ["a.b.c", "1a.2b.0000000c", ":1.2.0000000a"] {
+            let text = format!("RTID({alias}@Book)");
+            let id = Rtid::Alias {
+                alias: alias.into(),
+                table: "Book".into(),
             };
-            assert_eq!(text.parse::<Rtid>().unwrap(), raw);
-            assert_eq!(Rtid::from_pvz2_str(&text).unwrap(), raw);
-            assert_eq!(Rtid::from_runtime_str(&text).unwrap(), raw);
-            assert_eq!(raw.to_string(), text);
+            assert_eq!(text.parse::<Rtid>().unwrap(), id);
+            assert_eq!(id.to_string(), text);
         }
     }
 
     #[test]
-    fn test_rtid_runtime_format_parsing() {
-        let r =
-            Rtid::from_runtime_str("RTID(10.20.0000000a@SomeName)").expect("runtime full parse");
+    fn named_uids_use_decimal_generation_and_slot_and_a_hex_stamp() {
+        let text = "RTID(10.20.0000000a@SomeName)";
+        let reference: Rtid = text.parse().unwrap();
         assert_eq!(
-            r,
+            reference,
             Rtid::Uid {
-                id: 10,
-                group: 20,
-                obj: 0xa,
-                name: Some("SomeName".to_string()),
+                generation: 10,
+                slot: 20,
+                stamp: 0xa,
+                table_name: Some("SomeName".to_string()),
             }
         );
-        assert_eq!(r.to_runtime_string(), "RTID(10.20.0000000a@SomeName)");
-
-        let standard = Rtid::from_str("RTID(10.20.0000000a@SomeName)").unwrap();
-        assert_eq!(standard, r);
-        assert_eq!(standard.to_string(), "RTID(10.20.0000000a@SomeName)");
+        assert_eq!(reference.to_string(), text);
     }
 
     #[test]
@@ -380,8 +344,6 @@ mod tests {
             "RTID(18446744073709551616.1.00000000@Book)",
             "RTID(1.18446744073709551616.00000000@Book)",
             "RTID(1.2.100000000@Book)",
-            "RTID(:1.2@4294967296)",
-            "RTID(:18446744073709551616.0)",
         ] {
             assert!(
                 matches!(text.parse::<Rtid>(), Err(Error::ParseInt(_))),
@@ -481,17 +443,17 @@ mod tests {
     }
 
     #[test]
-    fn test_explicit_u32_varint_uses_alt_tag() {
+    fn test_explicit_u32_varint_uses_unsigned_tag() {
         let bytes = to_bytes(&VarIntU32(300)).expect("Serialization failed");
 
-        assert_eq!(payload_tag(&bytes), RtonTag::UnsignedVarInt32 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::U32VarInt as u8);
     }
 
     #[test]
-    fn test_explicit_u64_varint_uses_alt_tag() {
+    fn test_explicit_u64_varint_uses_unsigned_tag() {
         let bytes = to_bytes(&VarIntU64(300)).expect("Serialization failed");
 
-        assert_eq!(payload_tag(&bytes), RtonTag::UnsignedVarInt64 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::U64VarInt as u8);
     }
 
     #[test]
@@ -513,14 +475,14 @@ mod tests {
     fn test_small_positive_i32_uses_raw_varint_tag() {
         let bytes = to_bytes(&123i32).expect("Serialization failed");
 
-        assert_eq!(payload_tag(&bytes), RtonTag::RawVarInt32 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::I32RawVarInt as u8);
     }
 
     #[test]
     fn test_negative_i32_uses_zigzag_tag() {
         let bytes = to_bytes(&-1i32).expect("Serialization failed");
 
-        assert_eq!(payload_tag(&bytes), RtonTag::ZigZagVarInt32 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::I32ZigZagVarInt as u8);
     }
 
     #[test]
@@ -534,14 +496,14 @@ mod tests {
     fn test_small_positive_i64_uses_raw_varint_tag() {
         let bytes = to_bytes(&123i64).expect("Serialization failed");
 
-        assert_eq!(payload_tag(&bytes), RtonTag::RawVarInt64 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::I64RawVarInt as u8);
     }
 
     #[test]
     fn test_negative_i64_uses_zigzag_tag() {
         let bytes = to_bytes(&-1i64).expect("Serialization failed");
 
-        assert_eq!(payload_tag(&bytes), RtonTag::ZigZagVarInt64 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::I64ZigZagVarInt as u8);
     }
 
     #[test]
@@ -585,9 +547,9 @@ mod tests {
 
     #[test]
     fn test_small_u32_uses_unsigned_varint_tag() {
-        // 300 fits in 2 varint bytes (< 4) → should use 0x28 (UnsignedVarInt32)
+        // 300 fits in 2 varint bytes (< 4) → should use 0x28 (U32VarInt)
         let bytes = to_bytes(&300u32).expect("Serialization failed");
-        assert_eq!(payload_tag(&bytes), RtonTag::UnsignedVarInt32 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::U32VarInt as u8);
     }
 
     #[test]
@@ -599,9 +561,9 @@ mod tests {
 
     #[test]
     fn test_small_u64_uses_unsigned_varint_tag() {
-        // 300 fits in 2 varint bytes (< 8) → should use 0x48 (UnsignedVarInt64)
+        // 300 fits in 2 varint bytes (< 8) → should use 0x48 (U64VarInt)
         let bytes = to_bytes(&300u64).expect("Serialization failed");
-        assert_eq!(payload_tag(&bytes), RtonTag::UnsignedVarInt64 as u8);
+        assert_eq!(payload_tag(&bytes), RtonTag::U64VarInt as u8);
     }
 
     #[test]
@@ -670,10 +632,10 @@ mod tests {
     }
 
     #[test]
-    fn test_standard_utf8_string_uses_char_count_not_declared_byte_len() {
+    fn test_standard_wide_string_uses_char_count_not_declared_byte_len() {
         let mut bytes = standard_file_prefix();
         push_standard_latin1_def(&mut bytes, "v");
-        bytes.push(RtonTag::StringUtf8Direct as u8);
+        bytes.push(RtonTag::StringWideDirect as u8);
         bytes.push(2);
         bytes.push(0);
         bytes.extend_from_slice("雪x".as_bytes());
@@ -688,11 +650,11 @@ mod tests {
     }
 
     #[test]
-    fn test_rtid_utf8_name_uses_char_count_not_declared_byte_len() {
+    fn test_rtid_utf8_table_name_uses_char_count_not_declared_byte_len() {
         let mut bytes = standard_file_prefix();
         push_standard_latin1_def(&mut bytes, "v");
         bytes.push(RtonTag::Rtid as u8);
-        bytes.push(RtidPayloadTag::UidWithName as u8);
+        bytes.push(RtidPayloadTag::UidWithTableName as u8);
         bytes.push(1);
         bytes.push(0);
         bytes.extend_from_slice("雪".as_bytes());
@@ -708,10 +670,10 @@ mod tests {
             Value::Object(vec![(
                 "v".to_string(),
                 Value::Rtid(Rtid::Uid {
-                    group: 2,
-                    id: 1,
-                    obj: 3,
-                    name: Some("雪".to_string())
+                    slot: 2,
+                    generation: 1,
+                    stamp: 3,
+                    table_name: Some("雪".to_string())
                 })
             )])
         );
@@ -760,11 +722,9 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::BinaryField(Box::new(BinaryField {
-                    marker: 1,
-                    description: Some("0A0B".into()),
-                    data: BinaryBlob(vec![0xaa, 0xbb])
-                }))
+                Value::BinaryField(Box::new(
+                    BinaryField::new(1, "0A0B".into(), BinaryBlob(vec![0xaa, 0xbb])).unwrap()
+                ))
             )])
         );
 
@@ -785,11 +745,9 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::BinaryField(Box::new(BinaryField {
-                    marker: 0,
-                    description: Some("0A0B".into()),
-                    data: BinaryBlob(vec![0xaa, 0xbb, 0xcc])
-                }))
+                Value::BinaryField(Box::new(
+                    BinaryField::new(0, "0A0B".into(), BinaryBlob(vec![0xaa, 0xbb, 0xcc])).unwrap()
+                ))
             )])
         );
     }
@@ -831,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_paired_indexed_latin1_strings_consume_aux_offsets() {
+    fn test_indexed_latin1_keys_consume_value_end_offsets() {
         let mut bytes = indexed_file_prefix();
         bytes.push(RtonTag::IndexedObjectBegin as u8);
         push_indexed_latin1_def(&mut bytes, "first", false);
@@ -959,11 +917,9 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::BinaryField(Box::new(BinaryField {
-                    marker: 0,
-                    description: Some("0A0B".into()),
-                    data: BinaryBlob(vec![0xaa, 0xbb])
-                }))
+                Value::BinaryField(Box::new(
+                    BinaryField::new(0, "0A0B".into(), BinaryBlob(vec![0xaa, 0xbb])).unwrap()
+                ))
             )])
         );
     }
@@ -986,11 +942,9 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::BinaryField(Box::new(BinaryField {
-                    marker: 0,
-                    description: Some("0A0B".into()),
-                    data: BinaryBlob(vec![0xaa, 0xbb, 0xcc])
-                }))
+                Value::BinaryField(Box::new(
+                    BinaryField::new(0, "0A0B".into(), BinaryBlob(vec![0xaa, 0xbb, 0xcc])).unwrap()
+                ))
             )])
         );
     }
@@ -1013,11 +967,9 @@ mod tests {
             decoded,
             Value::Object(vec![(
                 "bin".to_string(),
-                Value::BinaryField(Box::new(BinaryField {
-                    marker: 0xcc,
-                    description: None,
-                    data: BinaryBlob(vec![0xaa, 0xbb])
-                }))
+                Value::BinaryField(Box::new(
+                    BinaryField::opaque_indexed(0xcc, BinaryBlob(vec![0xaa, 0xbb])).unwrap()
+                ))
             )])
         );
     }
@@ -1039,9 +991,9 @@ mod tests {
             ),
             (
                 "rid".to_string(),
-                Value::Rtid(Rtid::Raw {
-                    name: "child".to_string(),
-                    parent: "parent".to_string(),
+                Value::Rtid(Rtid::Alias {
+                    alias: "Leaf".to_string(),
+                    table: "Book".to_string(),
                 }),
             ),
         ]);
@@ -1056,7 +1008,7 @@ mod tests {
         assert!(body.contains(&(RtonTag::IndexedBinaryBlob as u8)));
         assert!(body.contains(&(RtonTag::IndexedRtid as u8)));
         assert!(body.contains(&(RtonTag::IndexedLatin1StringReference as u8)));
-        assert!(body.contains(&(RtonTag::IndexedLatin1StringDefinitionWithValueOffset as u8)));
+        assert!(body.contains(&(RtonTag::IndexedLatin1StringDefinitionWithValueEndOffset as u8)));
 
         let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
         assert_eq!(decoded, original);
@@ -1076,7 +1028,7 @@ mod tests {
 
         assert_eq!(
             bytes[pos],
-            RtonTag::IndexedLatin1StringDefinitionWithValueOffset as u8
+            RtonTag::IndexedLatin1StringDefinitionWithValueEndOffset as u8
         );
         pos += 1;
         assert_eq!(read_u32(&bytes, pos), 5);
@@ -1092,7 +1044,7 @@ mod tests {
 
         assert_eq!(
             bytes[pos],
-            RtonTag::IndexedLatin1StringReferenceWithValueOffset as u8
+            RtonTag::IndexedLatin1StringReferenceWithValueEndOffset as u8
         );
         pos += 1;
         assert_eq!(read_u32(&bytes, pos), payload_offset);

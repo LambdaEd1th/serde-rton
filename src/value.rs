@@ -97,15 +97,15 @@ pub enum Value {
 
 impl Value {
     /// Select by value even when a parser such as TOML reports positive integers as signed.
-    pub fn from_pvz2_i64(value: i64) -> Self {
+    pub fn from_text_i64(value: i64) -> Self {
         match u64::try_from(value) {
-            Ok(n) => Self::from_pvz2_u64(n),
+            Ok(n) => Self::from_text_u64(n),
             Err(_) => i32::try_from(value).map_or(Self::Int64(value), Self::Int32),
         }
     }
 
     /// Use `Int32` for small non-negative literals, then `UInt32` or `UInt64`.
-    pub fn from_pvz2_u64(value: u64) -> Self {
+    pub fn from_text_u64(value: u64) -> Self {
         match i32::try_from(value) {
             Ok(n) => Self::Int32(n),
             Err(_) => u32::try_from(value).map_or(Self::UInt64(value), Self::UInt32),
@@ -113,7 +113,7 @@ impl Value {
     }
 
     /// Choose single precision only when conversion to f32 and back is exact.
-    pub fn from_pvz2_f64(value: f64) -> Self {
+    pub fn from_text_f64(value: f64) -> Self {
         let narrow = value as f32;
         if value.is_finite() && f64::from(narrow) == value {
             Self::Float(narrow)
@@ -213,7 +213,7 @@ impl<'de> Deserialize<'de> for Value {
 #[derive(Clone, Copy)]
 pub(crate) enum Input<'a> {
     Binary,
-    // China diagnostics can record a runtime RTID spelling before it is normalized.
+    // Record handle syntax at the value token, before any file interpretation.
     Text(Option<&'a Cell<bool>>),
 }
 
@@ -266,14 +266,14 @@ impl<'de> Visitor<'de> for Input<'_> {
     fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
         Ok(match self {
             Self::Binary => Value::Int64(value),
-            Self::Text(_) => Value::from_pvz2_i64(value),
+            Self::Text(_) => Value::from_text_i64(value),
         })
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
         Ok(match self {
             Self::Binary => Value::UInt64(value),
-            Self::Text(_) => Value::from_pvz2_u64(value),
+            Self::Text(_) => Value::from_text_u64(value),
         })
     }
 
@@ -284,7 +284,7 @@ impl<'de> Visitor<'de> for Input<'_> {
     fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
         Ok(match self {
             Self::Binary => Value::Double(value),
-            Self::Text(_) => Value::from_pvz2_f64(value),
+            Self::Text(_) => Value::from_text_f64(value),
         })
     }
 
@@ -305,7 +305,7 @@ impl<'de> Visitor<'de> for Input<'_> {
         {
             if let Some(runtime) = runtime
                 && value.starts_with("RTID(:")
-                && matches!(id, Rtid::Uid { .. })
+                && value.parse::<crate::RuntimeHandle>().is_ok()
             {
                 runtime.set(true);
             }
