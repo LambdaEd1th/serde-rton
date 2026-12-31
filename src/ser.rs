@@ -420,8 +420,8 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
             }
             Inline::None => {}
         }
-        // Keys and already-typed strings are literal. Only explicit RTIDs or
-        // the text adapter may interpret "RTID(0)" as a reference.
+        // Keys and typed strings are literal. Value recognizes RTID text
+        // during text input, before binary serialization.
         let style = self.styles.next().unwrap_or_default();
         if style == Style::Asterisk && v == "*" {
             self.writer.write_u8(RtonTag::StringAsterisk as u8)?;

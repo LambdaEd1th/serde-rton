@@ -113,7 +113,6 @@ fn raw_ids_put_the_parent_first_on_the_wire() {
 
 #[test]
 fn client_json_ids_match_both_subtags() {
-    use serde_rton::Pvz2;
     for row in include_str!("vectors/rtid.tsv").lines().skip(1) {
         let mut fields = row.split('\t');
         let name = fields.next().unwrap();
@@ -126,26 +125,25 @@ fn client_json_ids_match_both_subtags() {
         };
         let runtime = compact(&[&[0xba][..], &body].concat());
         let json = format!(r#"{{"k":"{text}"}}"#);
-        let Pvz2(tree) = serde_json::from_str::<Pvz2<Value>>(&json).unwrap();
+        let tree: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(to_bytes(&tree).unwrap(), plain, "{name}");
         assert_eq!(to_compact_bytes(&tree).unwrap(), runtime, "{name}");
         for frame in [plain, runtime] {
             let decoded = from_bytes::<Value>(&frame).unwrap();
             assert_eq!(decoded, tree);
-            assert_eq!(serde_json::to_string(&Pvz2(&decoded)).unwrap(), json);
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
         }
     }
 }
 
 #[test]
 fn double_after_decimal_parsing_matches_client_precision_selection() {
-    use serde_rton::Pvz2;
     for row in include_str!("vectors/json-float.tsv").lines().skip(1) {
         let (literal, field) = row.split_once('\t').unwrap();
         let number = literal.parse::<f64>().unwrap();
         // Force the floating branch for inputs such as 0 and 16777217.
         let literal = serde_json::to_string(&number).unwrap();
-        let Pvz2(value) = serde_json::from_str::<Pvz2<Value>>(&literal).unwrap();
+        let value: Value = serde_json::from_str(&literal).unwrap();
         assert_eq!(
             to_bytes(&object(value)).unwrap(),
             standard(&hex(field)),
@@ -155,11 +153,11 @@ fn double_after_decimal_parsing_matches_client_precision_selection() {
 }
 
 #[test]
-fn client_profile_preserves_duplicates_and_handles_large_integers_without_truncation() {
-    use serde_rton::{Pvz2, Rtid};
+fn value_preserves_duplicates_and_handles_large_integers_without_truncation() {
+    use serde_rton::Rtid;
     let json =
         r#"{"a":-1,"a":[0,1,2147483648,18446744073709551615,-2147483649],"id":"RTID(a.b.c@Box)"}"#;
-    let Pvz2(tree) = serde_json::from_str::<Pvz2<Value>>(json).unwrap();
+    let tree: Value = serde_json::from_str(json).unwrap();
     assert_eq!(
         tree,
         Value::Object(vec![
@@ -183,8 +181,7 @@ fn client_profile_preserves_duplicates_and_handles_large_integers_without_trunca
             )
         ])
     );
-    assert_eq!(serde_json::to_string(&Pvz2(&tree)).unwrap(), json);
-    assert_eq!(serde_json::from_str::<Value>("1").unwrap(), Value::UInt8(1));
+    assert_eq!(serde_json::to_string(&tree).unwrap(), json);
     assert!(matches!(
         "RTID(a.b.c@Box)".parse::<Rtid>(),
         Ok(Rtid::Raw { .. })
@@ -198,6 +195,52 @@ fn client_profile_preserves_duplicates_and_handles_large_integers_without_trunca
             name: None
         }
     ));
+}
+
+#[test]
+fn text_selects_client_numbers_at_signed_and_unsigned_boundaries() {
+    let input = "[
+        -9223372036854775808, -2147483649, -2147483648, -1, 0, 1, 2147483647,
+        2147483648, 4294967295, 4294967296, 18446744073709551615, 1.5, 0.1
+    ]";
+    let expected = Value::Array(vec![
+        Value::Int64(i64::MIN),
+        Value::Int64(-2_147_483_649),
+        Value::Int32(i32::MIN),
+        Value::Int32(-1),
+        Value::Int32(0),
+        Value::Int32(1),
+        Value::Int32(i32::MAX),
+        Value::UInt32(2_147_483_648),
+        Value::UInt32(u32::MAX),
+        Value::UInt64(4_294_967_296),
+        Value::UInt64(u64::MAX),
+        Value::Float(1.5),
+        Value::Double(0.1),
+    ]);
+    assert_eq!(serde_json::from_str::<Value>(input).unwrap(), expected);
+    assert_eq!(yaml_serde::from_str::<Value>(input).unwrap(), expected);
+}
+
+#[test]
+fn binary_strings_keep_literal_block_syntax_while_text_imports_the_payload() {
+    use serde_rton::BinaryBlob;
+    let label = r#"$BINARY("FF", 1)"#;
+    let literal = Value::Object(vec![(label.into(), Value::String(label.into()))]);
+    for frame in [
+        to_bytes(&literal).unwrap(),
+        to_compact_bytes(&literal).unwrap(),
+    ] {
+        assert_eq!(from_bytes::<Value>(&frame).unwrap(), literal);
+    }
+    let json = serde_json::to_string(&literal).unwrap();
+    let parsed: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed,
+        Value::Object(vec![(label.into(), Value::Binary(BinaryBlob(vec![0xff])))])
+    );
+    let typed: std::collections::BTreeMap<String, String> = serde_json::from_str(&json).unwrap();
+    assert_eq!(typed[label], label);
 }
 
 #[test]
@@ -459,12 +502,12 @@ fn map_writers_only_emit_string_keys() {
 
 #[test]
 fn incomplete_blob_text_remains_editable() {
-    use serde_rton::{BinaryBlob, Pvz2};
+    use serde_rton::BinaryBlob;
     assert!(r#"$BINARY("0", 0)"#.parse::<BinaryBlob>().is_err());
     let text = r#""$BINARY(\"0\", 0)""#;
-    let Pvz2(value) = serde_json::from_str::<Pvz2<Value>>(text).unwrap();
+    let value: Value = serde_json::from_str(text).unwrap();
     assert!(matches!(value, Value::String(_)));
     let text = r#""$BINARY(\"FF\", 1)""#;
-    let Pvz2(value) = serde_json::from_str::<Pvz2<Value>>(text).unwrap();
+    let value: Value = serde_json::from_str(text).unwrap();
     assert_eq!(value, Value::Binary(BinaryBlob(vec![255])));
 }

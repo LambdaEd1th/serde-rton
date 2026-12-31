@@ -2,7 +2,7 @@
 //! 4.3.42.3 converter. No game files are needed to run these tests.
 use serde::Deserialize;
 use serde_rton::{
-    BinaryBlob, BinaryField, Error, FileVersion, Frame, Pvz2, Rtid, Value,
+    BinaryBlob, BinaryField, Error, FileVersion, Frame, Rtid, Value,
     china::{self, Issue},
     from_bytes, to_bytes, to_compact_bytes, transcode_to_compact,
 };
@@ -76,12 +76,12 @@ fn raw_block_data_survives_independent_descriptions_markers_and_text() {
             };
             let bytes = to_bytes(&tree).unwrap();
             assert_eq!(from_bytes::<Value>(&bytes).unwrap(), tree);
-            let json = serde_json::to_string(&Pvz2(&tree)).unwrap();
-            let Pvz2(parsed) = serde_json::from_str(&json).unwrap();
+            let json = serde_json::to_string(&tree).unwrap();
+            let parsed: Value = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, tree);
             assert_eq!(to_bytes(&parsed).unwrap(), bytes);
-            let yaml = yaml_serde::to_string(&Pvz2(&tree)).unwrap();
-            let Pvz2(parsed) = yaml_serde::from_str(&yaml).unwrap();
+            let yaml = yaml_serde::to_string(&tree).unwrap();
+            let parsed: Value = yaml_serde::from_str(&yaml).unwrap();
             assert_eq!(parsed, tree);
             let compact = to_compact_bytes(&tree).unwrap();
             let mut normalized = bytes.clone();
@@ -134,8 +134,8 @@ fn opaque_compact_blocks_never_invent_a_description() {
     let tree = from_bytes::<Value>(&source).unwrap();
     assert_eq!(to_compact_bytes(&tree).unwrap(), source);
     assert!(to_bytes(&tree).is_err());
-    let label = serde_json::to_string(&Pvz2(&tree)).unwrap();
-    let Pvz2(parsed) = serde_json::from_str(&label).unwrap();
+    let label = serde_json::to_string(&tree).unwrap();
+    let parsed: Value = serde_json::from_str(&label).unwrap();
     assert_eq!(parsed, tree);
     for malformed in [
         r#"$BINARY("FF", 2, 0, "41")"#,
@@ -144,7 +144,7 @@ fn opaque_compact_blocks_never_invent_a_description() {
         r#"$BINARY("", 0, 176, null)"#,
     ] {
         assert!(malformed.parse::<BinaryField>().is_err());
-        let Pvz2(value) = serde_json::from_value(serde_json::json!(malformed)).unwrap();
+        let value: Value = serde_json::from_value(serde_json::json!(malformed)).unwrap();
         assert_eq!(value, Value::String(malformed.to_owned()));
     }
 }
@@ -162,7 +162,7 @@ fn literal_keys_and_values_are_distinct_from_typed_references() {
         b"\x90\x07RTID(0)\x91\0\x90\x01*\x91\x01\x90\x04null\x84\xffDONE"
     );
     assert_eq!(from_bytes::<Value>(&standard).unwrap(), tree);
-    let Pvz2(text) = serde_json::from_str(r#"{"RTID(0)":"RTID(0)"}"#).unwrap();
+    let text: Value = serde_json::from_str(r#"{"RTID(0)":"RTID(0)"}"#).unwrap();
     assert_eq!(
         text,
         Value::Object(vec![("RTID(0)".into(), Value::Rtid(Rtid::Null))])
@@ -238,6 +238,22 @@ fn china_checks_both_uid_components_without_truncating_the_generic_form() {
 }
 
 #[test]
+fn china_diagnostics_leave_nested_text_values_unchanged() {
+    let text = r#"{
+        "k": [1, 1.5, 0.1, {"id": "RTID(:12.34@99)", "data": "$BINARY(\"01\", 1)"}],
+        "k": -1
+    }"#;
+    let plain: Value = serde_json::from_str(text).unwrap();
+    let checked: china::Text = serde_json::from_str(text).unwrap();
+    assert!(checked.runtime_rtid);
+    assert_eq!(checked.value, plain);
+    let yaml = yaml_serde::to_string(&plain).unwrap();
+    let checked: china::Text = yaml_serde::from_str(&yaml).unwrap();
+    assert!(!checked.runtime_rtid);
+    assert_eq!(checked.value, plain);
+}
+
+#[test]
 fn syntax_advisories_do_not_change_raw_names_or_runtime_identifiers() {
     for name in ["RTID(1Hero@Book)", "RTID(Leaf@)"] {
         let doc: china::Text = serde_json::from_value(serde_json::json!({"id":name})).unwrap();
@@ -246,7 +262,7 @@ fn syntax_advisories_do_not_change_raw_names_or_runtime_identifiers() {
             china::first_warning(&doc.value),
             Some(Issue::AmbiguousRtid { .. })
         ));
-        assert_eq!(serde_json::to_value(Pvz2(&doc.value)).unwrap()["id"], name);
+        assert_eq!(serde_json::to_value(&doc.value).unwrap()["id"], name);
         china::validate_value(&doc.value).unwrap();
     }
     let raw = r#"{"k":"RTID(\u003a1.2)"}"#;

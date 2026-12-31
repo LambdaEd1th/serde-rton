@@ -2,8 +2,8 @@
 
 `serde-rton` is a Serde-based reader and writer for PopCap/PvZ2 RTON files.
 
-Use `Value` for generic Serde interchange, or wrap a value in `Pvz2` to
-read and write the client’s text conventions with your chosen Serde format.
+Use `Value` directly for RTON and text. It applies the PvZ2 client’s number
+selection and recognizes RTID and binary block values when importing text.
 
 ## Features
 
@@ -108,68 +108,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## PvZ2 text conventions
 
-Use the `Pvz2` adapter for client JSON. The library has no runtime dependency
-on `serde_json`. When reading precise decimals, enable `serde_json`'s
-`float_roundtrip` feature.
+Deserialize text directly into `Value`. The library has no runtime dependency
+on `serde_json`. For precise decimal input, enable its `float_roundtrip` feature.
 
 ```rust
-use serde_rton::{Pvz2, Value, from_bytes, to_bytes};
+use serde_rton::{Value, from_bytes, to_bytes};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = r#"{"id":"RTID(12.34.0000abcd@.)","value":1.5,"value":5}"#;
-    let Pvz2(tree) = serde_json::from_str::<Pvz2<Value>>(text)?;
+    let tree: Value = serde_json::from_str(text)?;
     let bytes = to_bytes(&tree)?;
     let decoded: Value = from_bytes(&bytes)?;
-    assert_eq!(serde_json::to_string(&Pvz2(&decoded))?, text);
+    assert_eq!(serde_json::to_string(&decoded)?, text);
     Ok(())
 }
 ```
 
 - Raw IDs use `RTID(name@parent)` in text. Both binary encodings store the
   parent first. There is no automatic reversal of names from older exports.
-- `FromStr`, `Display`, Serde and `Pvz2` use decimal ID and group numbers,
+- `FromStr`, `Display` and Serde use decimal ID and group numbers,
   eight hexadecimal digits for the object, and `@.` for unnamed UIDs.
   `RTID(12.34.0000abcd@.)` means ID 12 and group 34. `RTID(a.b.c@Book)`
   refers to the raw name `a.b.c`. No hexadecimal ID guessing is applied.
 - The runtime protocol also accepts `RTID(:12.34)` and `RTID(:12.34@99)`.
   Use `to_runtime_string` for those short forms. The object after `@` is decimal.
-- Integer literals use `i32` when representable. Larger values retain their
-  range. A double is narrowed only if round-tripping through `f32` is exact.
-  Explicit Rust types and binary input retain their widths.
-- The adapter recognizes valid `$BINARY` strings. Keep the original binary
-  tree when editing if unmodified fields need to retain their original types.
+- JSON integers use `Int32` whenever possible. Larger positive integers use
+  `UInt32` or `UInt64`. Negative values below `i32::MIN` use `Int64`.
+- A finite double becomes a `Float` only if conversion to `f32` and back is exact.
+  For example, `1.5` becomes a `Float` and `0.1` stays a `Double`.
+- Keep the original binary tree if unmodified fields must retain exact types.
 
 ### Typed strings and binary blocks
 
-A Rust string or object key such as `RTID(0)` now writes a literal string.
-Use `Value::Rtid(Rtid::Null)` for an explicit reference. The PvZ2 text
-adapter still recognizes RTID values. `Option<Rtid>` reads `84`, `83 00`
-and `BA 00` as `None`.
+When importing text into `Value`, valid RTID and `$BINARY` strings become
+typed values. Malformed strings and all object keys stay literal. To write
+literal text that looks like a reference or a block, construct `Value::String`
+or use a typed Rust `String`. A binary string tag always reads as a string.
+
+Use `Value::Rtid(Rtid::Null)` for an explicit null reference.
+`Option<Rtid>` reads `84`, `83 00` and `BA 00` as `None`.
 
 The conventional `$BINARY("0102", 2)` form uses `Value::Binary`. For an
 independent description or marker, handle `Value::BinaryField` in exhaustive
 matches. For example, `$BINARY("0102", 2, 7, "696D67")` carries two raw bytes,
 marker 7 and the Latin-1 description `img`. Both strings use hex. This extended
-notation is for round trips through `Pvz2<Value>`. Compact stores the
+notation round-trips through `Value`. Compact stores the
 description and bytes but omits the standard marker. An unknown Compact
 description subtag uses `null` in the last position and can only be written
 back to Compact.
 
-## Generic JSON semantics
+## JSON round trips
 
-These rules apply to plain `Value` without the `Pvz2` adapter. JSON does
-not record the original RTON tags.
+JSON omits several RTON tag details.
 
-- Integer width is not preserved. For example, `Value::Int32(1)` serializes as
-  JSON number `1`; reading that JSON back into `Value` may produce
-  `Value::UInt8(1)` or another smallest fitting numeric variant.
-- VarInt tags are not preserved. `Value::VarIntI32(VarInt(1))` becomes a JSON
-  number and is read back as a normal integer value.
-- RTID values serialize as strings such as `"RTID(0)"` or
-  `"RTID(name@parent)"`. Valid RTID strings are read back as `Value::Rtid`.
-- Binary blobs serialize as strings like `"$BINARY(\"0A0B\", 2)"` in
-  human-readable formats. Reading that JSON string back into `Value` produces a
-  normal `Value::String`, not `Value::Binary`.
+- Integer widths and VarInt tags can change. For example, `Value::UInt8(1)`
+  and `Value::VarIntI32(VarInt(1))` both emit `1` and read back as `Value::Int32(1)`.
+- Literal strings that match RTID or binary block syntax share the same
+  JSON representation as their typed equivalents.
 - `Value::Null` serializes as JSON `null`. Both `null` and `"RTID(0)"`
   deserialize to `Value::Rtid(Rtid::Null)`.
 - `serde_json` does not accept `NaN`, `Infinity`, or `-Infinity` as input.
@@ -391,8 +386,7 @@ fn main() -> serde_rton::Result<()> {
 - `src/de.rs` and `src/de/` handle deserialization, arrays and typed RTIDs.
 - `src/ser.rs` and `src/ser/` write standard and compact frames and check map keys.
 - `src/frame.rs` handles version detection and root validation.
-- `src/pvz2.rs` defines the opt-in text adapter.
-- `src/value.rs`: dynamic `Value` AST and Serde implementation.
+- `src/value.rs` defines the dynamic tree, Serde implementation and client text rules.
 - `src/rtid.rs`: SexyAppFramework `RtId` value parsing and serialization.
 - `src/tags.rs`: file markers and tag identifiers.
 - `src/binary.rs`: `BinaryBlob` support.

@@ -7,7 +7,7 @@
 //!
 //! The crate focuses on binary RTON. For JSON output or input, use standard
 //! Serde formats such as `serde_json` directly with [`Value`] or your own
-//! structs. Wrap a tree in [`Pvz2`] for client JSON conventions.
+//! structs. [`Value`] applies the client JSON conventions directly.
 //!
 //! # Reading and writing typed data
 //!
@@ -62,9 +62,9 @@
 //! # }
 //! ```
 //!
-//! JSON is a semantic text representation here, not an exact RTON tag-preserving
-//! bridge. Numeric widths, VarInt tags, and binary blob tags are not preserved
-//! by plain `serde_json`.
+//! JSON input selects numeric types using the PvZ2 client rules. It recognizes
+//! valid RTIDs and `$BINARY` blocks in value positions. Keep the original RTON
+//! when editing fields whose exact widths or VarInt tags must be preserved.
 
 pub mod binary;
 pub mod china;
@@ -72,7 +72,6 @@ pub mod crypto;
 pub mod de;
 pub mod error;
 mod frame;
-mod pvz2;
 pub mod rtid;
 pub mod ser;
 pub mod tags;
@@ -82,7 +81,6 @@ pub mod varint;
 pub use binary::{BinaryBlob, BinaryField};
 pub use error::{Error, Result};
 pub use frame::{FileVersion, Frame};
-pub use pvz2::Pvz2;
 pub use rtid::Rtid;
 pub use tags::{RtidPayloadTag, RtonTag};
 pub use value::Value;

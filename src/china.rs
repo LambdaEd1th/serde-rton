@@ -40,12 +40,12 @@ pub enum Issue {
     BinaryMarker { path: String },
 }
 
-/// Deserialize client-style text as [`crate::Pvz2`] while remembering
-/// runtime colon forms that cannot be distinguished after parsing.
+/// Deserialize a [`Value`] and record runtime colon forms that would
+/// otherwise be indistinguishable after parsing.
 /// Escapes are handled by the text deserializer. Keys are never interpreted.
 #[derive(Debug)]
 pub struct Text {
-    /// Tree with the same typed values as `Pvz2<Value>`.
+    /// The same tree produced by deserializing [`Value`] directly.
     pub value: Value,
     /// At least one parsed value used a runtime colon spelling.
     pub runtime_rtid: bool,
@@ -55,7 +55,7 @@ impl<'de> Deserialize<'de> for Text {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         use serde::de::DeserializeSeed;
         let runtime = std::cell::Cell::new(false);
-        let value = crate::value::Input::Pvz2(Some(&runtime)).deserialize(d)?;
+        let value = crate::value::Input::Text(Some(&runtime)).deserialize(d)?;
         Ok(Self {
             value,
             runtime_rtid: runtime.get(),

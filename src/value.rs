@@ -5,8 +5,8 @@
 //! `serde_rton` for binary output and through human-readable Serde formats such
 //! as `serde_json` for debugging or text editing.
 //!
-//! Human-readable formats are semantic, not tag-preserving: integer widths,
-//! VarInt tags, and binary blob tags may not round-trip exactly through JSON.
+//! Text follows the client’s number and string conventions. Binary input
+//! retains the types carried by the RTON tags.
 
 use crate::binary::{BinaryBlob, BinaryField};
 use crate::rtid::Rtid;
@@ -14,6 +14,7 @@ use crate::varint::VarInt;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
 
@@ -22,6 +23,21 @@ use std::str::FromStr;
 /// Objects are stored as ordered key-value pairs rather than a map. This matches
 /// PvZ2's order-sensitive object streams and allows duplicate keys to survive
 /// `serde_json` serialization.
+///
+/// Text input uses the PvZ2 rules for integer widths, floating-point precision,
+/// RTID values and binary blocks. Object keys stay literal strings.
+///
+/// ```
+/// use serde_rton::{BinaryBlob, Value};
+/// let text = r#"{"k":1,"k":1.5,"data":"$BINARY(\"FF\", 1)"}"#;
+/// let tree: Value = serde_json::from_str(text).unwrap();
+/// assert_eq!(tree, Value::Object(vec![
+///     ("k".into(), Value::Int32(1)),
+///     ("k".into(), Value::Float(1.5)),
+///     ("data".into(), Value::Binary(BinaryBlob(vec![0xff]))),
+/// ]));
+/// assert_eq!(serde_json::to_string(&tree).unwrap(), text);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// Semantic null value.
@@ -80,35 +96,26 @@ pub enum Value {
 }
 
 impl Value {
-    /// Creates the narrowest signed integer variant that can hold `v`.
-    ///
-    /// This is used when deserializing generic signed integer inputs such as
-    /// JSON numbers.
-    pub fn new_int(v: i64) -> Self {
-        if (i8::MIN as i64..=i8::MAX as i64).contains(&v) {
-            Value::Int8(v as i8)
-        } else if (i16::MIN as i64..=i16::MAX as i64).contains(&v) {
-            Value::Int16(v as i16)
-        } else if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-            Value::Int32(v as i32)
-        } else {
-            Value::Int64(v)
+    /// Use `Int32` for signed literals in range and `Int64` otherwise.
+    pub fn from_pvz2_i64(value: i64) -> Self {
+        i32::try_from(value).map_or(Self::Int64(value), Self::Int32)
+    }
+
+    /// Use `Int32` for small non-negative literals, then `UInt32` or `UInt64`.
+    pub fn from_pvz2_u64(value: u64) -> Self {
+        match i32::try_from(value) {
+            Ok(n) => Self::Int32(n),
+            Err(_) => u32::try_from(value).map_or(Self::UInt64(value), Self::UInt32),
         }
     }
 
-    /// Creates the narrowest unsigned integer variant that can hold `v`.
-    ///
-    /// This is used when deserializing generic unsigned integer inputs such as
-    /// JSON numbers.
-    pub fn new_uint(v: u64) -> Self {
-        if v <= u8::MAX as u64 {
-            Value::UInt8(v as u8)
-        } else if v <= u16::MAX as u64 {
-            Value::UInt16(v as u16)
-        } else if v <= u32::MAX as u64 {
-            Value::UInt32(v as u32)
+    /// Choose single precision only when conversion to f32 and back is exact.
+    pub fn from_pvz2_f64(value: f64) -> Self {
+        let narrow = value as f32;
+        if value.is_finite() && f64::from(narrow) == value {
+            Self::Float(narrow)
         } else {
-            Value::UInt64(v)
+            Self::Double(value)
         }
     }
 }
@@ -193,7 +200,7 @@ impl<'de> Deserialize<'de> for Value {
         D: de::Deserializer<'de>,
     {
         if deserializer.is_human_readable() {
-            Input::Generic.deserialize(deserializer)
+            Input::Text(None).deserialize(deserializer)
         } else {
             Input::Binary.deserialize(deserializer)
         }
@@ -203,8 +210,8 @@ impl<'de> Deserialize<'de> for Value {
 #[derive(Clone, Copy)]
 pub(crate) enum Input<'a> {
     Binary,
-    Generic,
-    Pvz2(Option<&'a std::cell::Cell<bool>>),
+    // China diagnostics can record a runtime RTID spelling before it is normalized.
+    Text(Option<&'a Cell<bool>>),
 }
 
 impl<'de> DeserializeSeed<'de> for Input<'_> {
@@ -213,13 +220,13 @@ impl<'de> DeserializeSeed<'de> for Input<'_> {
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
         match self {
             Self::Binary => d.deserialize_newtype_struct(crate::de::TYPED_VALUE, self),
-            Self::Generic | Self::Pvz2(_) => d.deserialize_any(self),
+            Self::Text(_) => d.deserialize_any(self),
         }
     }
 }
 
 impl<'de> Visitor<'de> for Input<'_> {
-    type Value = crate::value::Value;
+    type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("any valid RTON value")
@@ -256,16 +263,14 @@ impl<'de> Visitor<'de> for Input<'_> {
     fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
         Ok(match self {
             Self::Binary => Value::Int64(value),
-            Self::Generic => Value::new_int(value),
-            Self::Pvz2(_) => Value::from_pvz2_i64(value),
+            Self::Text(_) => Value::from_pvz2_i64(value),
         })
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
         Ok(match self {
             Self::Binary => Value::UInt64(value),
-            Self::Generic => Value::new_uint(value),
-            Self::Pvz2(_) => Value::from_pvz2_u64(value),
+            Self::Text(_) => Value::from_pvz2_u64(value),
         })
     }
 
@@ -275,8 +280,8 @@ impl<'de> Visitor<'de> for Input<'_> {
 
     fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
         Ok(match self {
-            Self::Pvz2(_) => Value::from_pvz2_f64(value),
-            _ => Value::Double(value),
+            Self::Binary => Value::Double(value),
+            Self::Text(_) => Value::from_pvz2_f64(value),
         })
     }
 
@@ -289,11 +294,13 @@ impl<'de> Visitor<'de> for Input<'_> {
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
-        if !matches!(self, Self::Binary)
-            && value.starts_with("RTID(")
+        let Self::Text(runtime) = self else {
+            return Ok(Value::String(value));
+        };
+        if value.starts_with("RTID(")
             && let Ok(id) = Rtid::from_str(&value)
         {
-            if let Self::Pvz2(Some(runtime)) = self
+            if let Some(runtime) = runtime
                 && value.starts_with("RTID(:")
                 && matches!(id, Rtid::Uid { .. })
             {
@@ -301,7 +308,7 @@ impl<'de> Visitor<'de> for Input<'_> {
             }
             return Ok(Value::Rtid(id));
         }
-        if matches!(self, Self::Pvz2(_)) && value.starts_with("$BINARY(") {
+        if value.starts_with("$BINARY(") {
             if let Ok(blob) = BinaryBlob::from_str(&value) {
                 return Ok(Value::Binary(blob));
             }
