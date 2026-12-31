@@ -1,26 +1,25 @@
 //! RTON file markers and tag identifiers.
 //!
-//! These types model the on-disk tag bytes used by standard RTON and PvZ2
-//! compact runtime RTON.
+//! These constants and tags describe Standard RTON and Indexed RTON.
 
 use num_enum::TryFromPrimitive;
 
 // ================= CONSTANTS =================
 
-/// Standard RTON file magic.
+/// File magic shared by both RTON encodings.
 pub const FILE_HEADER: &[u8] = b"RTON";
-/// Standard RTON footer marker.
+/// Footer shared by both RTON encodings.
 pub const FILE_FOOTER: &[u8] = b"DONE";
-/// Standard RTON low-word file version.
+/// Standard RTON header fields `(1, 0)` as a little-endian word.
 pub const STANDARD_FILE_VERSION: u32 = 1;
-/// PvZ2 compact runtime RTON file version.
-pub const COMPACT_FILE_VERSION: u32 = 0x0001_0001;
+/// Indexed RTON header fields `(1, 1)` as a little-endian word.
+pub const INDEXED_FILE_VERSION: u32 = 0x0001_0001;
 
 /// Raw RTON tag byte identifiers.
 ///
 /// Standard RTON uses tags such as `0x85` for objects and `0x90`-`0x93` for
-/// interned strings. PvZ2 compact runtime RTON additionally uses `0xB0`-`0xBC`
-/// tags for offset-addressed strings, compact arrays, RTID, binary blobs, and
+/// interned strings. Indexed RTON additionally uses `0xB0`-`0xBC`
+/// tags for offset-addressed strings, indexed arrays, RTID, binary blobs, and
 /// booleans.
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Clone, Copy)]
 #[repr(u8)]
@@ -99,79 +98,78 @@ pub enum RtonTag {
     /// Object end marker.
     ObjectEnd = 0xff,
 
-    // ---- Compact-transcode tags (0xB0–0xBC) -----------------------------------
+    // ---- Indexed RTON tags (0xB0–0xBC) -----------------------------------
     //
-    // PvZ2 emits these tags exclusively on the compact-transcode path
+    // PvZ2 emits these tags exclusively when building the indexed layout
     // (sub_1024e7b5c → sub_1024e7d18 → sub_1024eb604), triggered during
     // resource/package loading (mResourceManager->Init → sub_1024e2b48).
     // They are NOT used by the main JSON→RTON writer and do not appear in
     // standard .rton distribution files — they are a runtime memory format.
-    /// Compact Latin-1 / single-byte string definition.
+    /// Indexed Latin-1 / single-byte string definition.
     ///
     /// Payload: `u32 byte_len_including_nul`, then Latin-1 bytes including the
     /// trailing NUL.  References point at the absolute output offset of this
     /// byte payload.
-    CompactLatin1StringDefinition = 0xB0,
+    IndexedLatin1StringDefinition = 0xB0,
 
-    /// Compact Latin-1 / single-byte string reference.
+    /// Indexed Latin-1 / single-byte string reference.
     ///
     /// Payload: `u32 payload_offset`.
-    CompactLatin1StringReference = 0xB1,
+    IndexedLatin1StringReference = 0xB1,
 
-    /// Compact UTF-32 string definition.
+    /// Indexed UTF-32 string definition.
     ///
-    /// Despite the historical name, the compact payload is UTF-32LE-ish:
-    /// `u32 byte_len` followed by 32-bit codepoints including a trailing zero.
-    CompactUtf32StringDefinition = 0xB2,
+    /// A `u32` byte length precedes the UTF-32LE code points and trailing zero.
+    IndexedUtf32StringDefinition = 0xB2,
 
-    /// Compact UTF-32 string reference.
+    /// Indexed UTF-32 string reference.
     ///
     /// Payload: `u32 payload_offset`.
-    CompactUtf32StringReference = 0xB3,
+    IndexedUtf32StringReference = 0xB3,
 
-    /// Compact Latin-1 / single-byte string definition with value-end offset tracking.
+    /// Indexed Latin-1 / single-byte string definition with value-end offset tracking.
     ///
     /// Payload is B0 plus an extra trailing `u32`.
-    CompactLatin1StringDefinitionWithValueOffset = 0xB4,
+    IndexedLatin1StringDefinitionWithValueOffset = 0xB4,
 
-    /// Compact Latin-1 / single-byte string reference with value-end offset tracking.
+    /// Indexed Latin-1 / single-byte string reference with value-end offset tracking.
     ///
     /// Payload is B1 plus an extra trailing `u32`.
-    CompactLatin1StringReferenceWithValueOffset = 0xB5,
+    IndexedLatin1StringReferenceWithValueOffset = 0xB5,
 
-    /// Compact UTF-32 string definition with value-end offset tracking.
+    /// Indexed UTF-32 string definition with value-end offset tracking.
     ///
     /// Payload is B2 plus an extra trailing `u32`.
-    CompactUtf32StringDefinitionWithValueOffset = 0xB6,
+    IndexedUtf32StringDefinitionWithValueOffset = 0xB6,
 
-    /// Compact UTF-32 string reference with value-end offset tracking.
+    /// Indexed UTF-32 string reference with value-end offset tracking.
     ///
     /// Payload is B3 plus an extra trailing `u32`.
-    CompactUtf32StringReferenceWithValueOffset = 0xB7,
+    IndexedUtf32StringReferenceWithValueOffset = 0xB7,
 
-    /// Compact object start (compact-path ≈ 0x85).
-    CompactObjectBegin = 0xB8,
+    /// Indexed object start, including the explicit root at byte 8.
+    IndexedObjectBegin = 0xB8,
 
-    /// Compact array start.
+    /// Indexed array start.
     ///
     /// A `0xFD` marker and `u32` capacity precede `capacity + 1` offsets.
     /// The last used slot points past `0xFE`. Unused slots are zero.
-    CompactArrayBegin = 0xB9,
+    IndexedArrayBegin = 0xB9,
 
-    /// Compact RTID / RTID-zero.
+    /// Indexed RTID / RTID-zero.
     ///
     /// ⚠ Previously misnamed `StrNativeX3` (inherited from Sen's reference
     /// implementation).  Hopper decompilation of sub_1024eb604 confirms
     /// this tag encodes RTID values, not strings.
-    CompactRtid = 0xBA,
+    IndexedRtid = 0xBA,
 
-    /// Compact binary blob.
+    /// Indexed binary blob.
     ///
-    /// Payload: a compact Latin-1 hex string (B0/B1/B4/B5), then `u32 raw_len`.
-    CompactBinaryBlob = 0xBB,
+    /// A description or opaque tag precedes the `u32` length and raw bytes.
+    IndexedBinaryBlob = 0xBB,
 
     /// Bool with a payload byte (0 → false, non-zero → true).
-    CompactBoolean = 0xBC,
+    IndexedBoolean = 0xBC,
 }
 
 /// RTID payload sub-tag byte identifiers.

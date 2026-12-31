@@ -18,17 +18,17 @@ struct Array<'a, 'de, R> {
 impl<'de, R: Read + Seek> Deserializer<'de, R> {
     pub(super) fn read_array<V: Visitor<'de>>(
         &mut self,
-        compact: bool,
+        indexed: bool,
         visitor: V,
     ) -> Result<V::Value> {
         if self.reader.read_u8()? != RtonTag::ArrayCapacity as u8 {
             return Err(Error::ArrayCapacityTagMismatch);
         }
-        let (capacity, offsets) = if compact {
+        let (capacity, offsets) = if indexed {
             let capacity = self.reader.read_u32::<LittleEndian>()?;
             let count = capacity
                 .checked_add(1)
-                .ok_or_else(|| Error::Message("Compact array capacity overflow".into()))?;
+                .ok_or_else(|| Error::Message("Indexed array capacity overflow".into()))?;
             // Read the table incrementally so a truncated frame only allocates
             // space for the entries actually present.
             let mut offsets = Vec::with_capacity(count.min(1024) as usize);
@@ -68,7 +68,7 @@ impl<R: Read + Seek> Array<'_, '_, R> {
                 let actual = self.de.frame_position()?;
                 if expected != actual {
                     return Err(Error::Message(format!(
-                        "Compact array offset mismatch: expected {expected}, got {actual}"
+                        "Indexed array offset mismatch: expected {expected}, got {actual}"
                     )));
                 }
             }
@@ -98,13 +98,13 @@ impl<R: Read + Seek> Array<'_, '_, R> {
             })?;
         }
         // Both encodings terminate even a full or empty array. The final used
-        // Compact offset points just past this array's own terminator.
+        // Indexed offset points just past this array's own terminator.
         self.de.take_tag()?;
         self.validate_offset()?;
         if let Some(offsets) = &self.offsets
             && offsets[self.consumed + 1..].iter().any(|&slot| slot != 0)
         {
-            return Err(Error::Message("Nonzero unused compact array offset".into()));
+            return Err(Error::Message("Nonzero unused indexed array offset".into()));
         }
         self.finished = true;
         Ok(true)

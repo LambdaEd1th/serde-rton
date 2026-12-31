@@ -1,4 +1,4 @@
-case	standard_value	compact_value_at_20
+case	standard_value	indexed_value_at_20
 empty	86fd00fe	b9fd000000001f000000fe
 boolean	86fd020100fe	b9fd0200000026000000280000002b000000bc01bc00fe
 nested	86fd0186fd00fefe	b9fd01000000220000002e000000b9fd000000002d000000fefe

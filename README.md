@@ -11,9 +11,9 @@ selection and recognizes RTID and binary block values when importing text.
 - Serialize Rust values back to standard RTON with `serde::Serialize`.
 - Use `serde_rton::Value` as a dynamic AST when the schema is unknown.
 - Preserve object entry order and duplicate keys when using `Value`.
-- Read standard RTON files and PvZ2 compact runtime RTON files.
+- Read both Standard RTON and Indexed RTON.
 - Write standard RTON with `to_bytes` / `to_writer`.
-- Write compact runtime RTON with `to_compact_bytes` / `to_compact_writer`.
+- Write Indexed RTON with `to_indexed_bytes` or `to_indexed_writer`.
 - Support RTID values, BinaryBlob values, string interning, direct strings, and
   explicit VarInt wrappers.
 - Provide optional Rijndael-192-CBC helpers for encrypted PvZ2 RTON payloads
@@ -153,10 +153,10 @@ The conventional `$BINARY("0102", 2)` form uses `Value::Binary`. For an
 independent description or marker, handle `Value::BinaryField` in exhaustive
 matches. For example, `$BINARY("0102", 2, 7, "696D67")` carries two raw bytes,
 marker 7 and the Latin-1 description `img`. Both strings use hex. This extended
-notation round-trips through `Value`. Compact stores the
-description and bytes but omits the standard marker. An unknown Compact
+notation round-trips through `Value`. Indexed RTON stores the
+description and bytes but omits the standard marker. An unknown Indexed
 description subtag uses `null` in the last position and can only be written
-back to Compact.
+back to Indexed RTON.
 
 ## JSON round trips
 
@@ -251,7 +251,7 @@ use serde_rton::{DirectStr, VarInt};
 #[derive(Serialize)]
 struct EncodedFields {
     // Forces signed varint tag selection instead of the adaptive default.
-    compact_i32: VarInt<i32>,
+    varint_i32: VarInt<i32>,
 
     // Emits a direct string tag (0x81/0x82) instead of an interned string
     // definition/reference pair (0x90-0x93).
@@ -285,19 +285,19 @@ fn set_flag(input: &[u8]) -> serde_rton::Result<Vec<u8>> {
 ```
 
 Wide strings (`82` and `92`) accept paired CESU-8 surrogates. Writers emit
-standard UTF-8. Narrow strings always use Latin-1. Compact decoding removes
+standard UTF-8. Narrow strings always use Latin-1. Indexed decoding removes
 only the final terminator, retaining text after embedded zero characters.
 
 ## PvZ2 China compatibility
 
 Use `china::validate_frame(bytes)` before delivering a standard file to the
-China client or `china::transcode_to_compact(bytes)` to check and convert in
+China client or `china::transcode_to_indexed(bytes)` to check and convert in
 one call. This profile additionally requires matching wide string byte
 lengths and exact array counts. It rejects RTID groups and IDs
 above `u32::MAX` with their field paths. The checked converter writes an
 unnamed all-zero UID as null and uses `.` for an empty raw parent.
 
-For general editing, `from_bytes` and `transcode_to_compact` accept spare
+For general editing, `from_bytes` and `transcode_to_indexed` accept spare
 array slots, follow wide character counts and retain 64-bit UID components.
 `Frame::china_layout_issue` reports a layout problem without rejecting the
 generic read. `china::diagnostic` reports
@@ -307,25 +307,27 @@ width issues and display risks such as embedded NULs. Deserialize text into
 ## Frame rules
 
 Standard RTON starts with an implicit object immediately after the header.
-Compact RTON requires `0xB8` there. An explicit `0x85` or `0xB8` at the root
+Indexed RTON requires `0xB8` there. An explicit `0x85` or `0xB8` at the root
 of a standard frame is rejected. Nested objects retain their own start tags.
 
 Use string keys at every level. Standard keys use `81`, `82` or `90`–`93`,
-and Compact keys use `B0`–`B7`. The literal keys `"*"` and `"RTID(0)"`
+and Indexed keys use `B0`–`B7`. The literal keys `"*"` and `"RTID(0)"`
 are valid strings. Value tags `02`, `83`, `84` and `BA` cannot serve as keys.
 `Error::InvalidKey` reports the tag and byte offset relative to the frame.
 
-## Compact Runtime RTON
+## Indexed RTON
 
-PvZ2 also has a compact runtime RTON form using tags such as `0xB0`-`0xBC`.
-This crate can read compact files and can write semantic `Value` trees to the
-compact runtime form. `FileVersion::from_header` reads the version word.
+PvZ2 converts Standard RTON (`0x00000001`) to Indexed RTON (`0x00010001`)
+when loading resources. `FileVersion::from_header` distinguishes the two
+encodings. The indexed layout uses tags `0xB0`–`0xBC` and adds offsets so the
+reader can skip a field or locate an array element directly. These offsets
+usually increase the file size.
 
-Compact arrays store a little-endian capacity and `capacity + 1` offsets.
+Indexed arrays store a little-endian capacity and `capacity + 1` offsets.
 The last used offset points just past `0xFE`. Unused offsets are zero.
-Every array requires its own `0xFE`, even when empty or full. Compact files
-written without these markers are rejected. Use `transcode_to_compact` on a
-complete frame to preserve spare capacity, or `decode_and_compact` when
+Every array requires its own `0xFE`, even when empty or full. Indexed files
+written without these markers are rejected. Use `transcode_to_indexed` on a
+complete frame to preserve spare capacity, or `decode_and_index` when
 you need both the tree and bytes. A fresh `Value::Array` writes its element
 count as capacity. Offsets are relative to the beginning of the frame.
 To bound allocations from short inputs, transcoding permits unused offset
@@ -333,12 +335,12 @@ slots totaling up to 64 MiB or the input length, whichever is larger.
 This allowance does not apply to slots for actual elements.
 
 ```rust
-use serde_rton::{to_compact_bytes, Value};
+use serde_rton::{to_indexed_bytes, Value};
 
 fn main() -> serde_rton::Result<()> {
     let value = Value::Object(vec![("flag".to_string(), Value::Bool(true))]);
-    let bytes = to_compact_bytes(&value)?;
-    std::fs::write("runtime.rton", bytes)?;
+    let bytes = to_indexed_bytes(&value)?;
+    std::fs::write("indexed.rton", bytes)?;
     Ok(())
 }
 ```
@@ -385,7 +387,7 @@ fn main() -> serde_rton::Result<()> {
 
 - `src/lib.rs`: crate entry point and public re-exports.
 - `src/de.rs` and `src/de/` handle deserialization, arrays and typed RTIDs.
-- `src/ser.rs` and `src/ser/` write standard and compact frames and check map keys.
+- `src/ser.rs` and `src/ser/` write standard and indexed frames and check map keys.
 - `src/frame.rs` handles version detection and root validation.
 - `src/value.rs` defines the dynamic tree, Serde implementation and client text rules.
 - `src/rtid.rs`: SexyAppFramework `RtId` value parsing and serialization.
@@ -397,7 +399,7 @@ fn main() -> serde_rton::Result<()> {
 
 ## Testing
 
-`tests/china.rs` uses synthetic inputs and expected standard-to-Compact
+`tests/china.rs` uses synthetic inputs and expected Standard-to-Indexed
 results from the China iOS 4.3.42.3 converter. Run `cargo test --test china`
 to verify the regional rules alongside the shared frame checks.
 
@@ -412,7 +414,7 @@ checked with:
 
 - `RTON -> Value`
 - `RTON -> Value -> standard RTON -> Value`
-- `RTON -> Value -> compact RTON -> Value`
+- `RTON -> Value -> indexed RTON -> Value`
 - `RTON -> Value -> serde_json -> Value -> RTON`
 
 `tests/pvz2_vectors.rs` checks synthetic fields against recorded iOS client

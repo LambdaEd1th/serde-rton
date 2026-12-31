@@ -8,7 +8,7 @@ covering common structures seen in real data.
 | File | Why it is included |
 | ---- | ------------------ |
 | `rton/PACKAGES/VERSION.RTON` | Tiny file for smoke tests and minimal object handling. |
-| `rton/PACKAGES/COLORS.RTON` | Compact numeric table with many repeated string keys. |
+| `rton/PACKAGES/COLORS.RTON` | Small numeric table with many repeated string keys. |
 | `rton/PACKAGES/CREATURETYPES.RTON` | Small file containing RTID values. |
 | `rton/PACKAGES/HOTUI/ALMANACWIDGET.RTON` | UI layout data with RTIDs, bools, floats, arrays, and duplicate keys. |
 | `rton/PACKAGES/LEVELS/EGYPT16.RTON` | Level data with nested arrays/objects, many RTIDs, and duplicate keys. |
@@ -22,5 +22,5 @@ These samples are covered by `tests/curated_samples.rs`, which verifies:
 
 - `RTON -> Value`
 - `RTON -> Value -> standard RTON -> Value`
-- `RTON -> Value -> compact RTON -> Value`
+- `RTON -> Value -> indexed RTON -> Value`
 - `RTON -> Value -> serde_json -> Value -> RTON -> Value`

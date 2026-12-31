@@ -1,4 +1,4 @@
-type	input	standard	compact
+type	input	standard	indexed
 i32	0	21	2000000000
 i32	1	2401	2001000000
 i32	63	243f	203f000000

@@ -1,8 +1,7 @@
 //! RTON deserialization.
 //!
 //! The primary entry points are [`from_bytes`] and [`from_reader`]. They accept
-//! standard RTON files and the PvZ2 compact runtime variant when the file header
-//! uses the compact version marker.
+//! Standard RTON and Indexed RTON according to the version in the file header.
 
 mod array;
 pub(crate) mod payload;
@@ -36,8 +35,8 @@ pub struct Deserializer<'de, R> {
     reader: R,
     standard_latin1_strings_by_index: Vec<String>,
     standard_utf8_strings_by_index: Vec<String>,
-    compact_latin1_strings_by_offset: HashMap<u32, String>,
-    compact_utf32_strings_by_offset: HashMap<u32, String>,
+    indexed_latin1_strings_by_offset: HashMap<u32, String>,
+    indexed_utf32_strings_by_offset: HashMap<u32, String>,
     is_root: bool,
     version: FileVersion,
     pending_tag: Option<u8>,
@@ -56,8 +55,8 @@ impl<'de, R: Read> Deserializer<'de, R> {
             reader,
             standard_latin1_strings_by_index: Vec::new(),
             standard_utf8_strings_by_index: Vec::new(),
-            compact_latin1_strings_by_offset: HashMap::new(),
-            compact_utf32_strings_by_offset: HashMap::new(),
+            indexed_latin1_strings_by_offset: HashMap::new(),
+            indexed_utf32_strings_by_offset: HashMap::new(),
             is_root: true,
             version: FileVersion::Standard,
             pending_tag: None,
@@ -137,7 +136,7 @@ pub fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 /// Deserializes a complete RTON stream into `T`.
 ///
-/// Compact offsets are relative to the reader position at entry. On success,
+/// Indexed offsets are relative to the reader position at entry. On success,
 /// the reader is positioned just after `DONE`, leaving any suffix untouched.
 pub fn from_reader<R: Read + Seek, T: DeserializeOwned>(reader: R) -> Result<T> {
     read_frame(reader, false).map(|(value, _, _)| value)
@@ -207,17 +206,17 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             .stream_position()?
             .checked_sub(self.frame_start + u64::from(self.pending_tag.is_some()))
             .and_then(|pos| u32::try_from(pos).ok())
-            .ok_or_else(|| Error::Message("Compact RTON offset exceeds u32".into()))
+            .ok_or_else(|| Error::Message("Indexed RTON offset exceeds u32".into()))
     }
 
-    fn read_compact_latin1_string_definition(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_latin1_string_definition(&mut self, paired: bool) -> Result<String> {
         let len = self.reader.read_u32::<LittleEndian>()?;
         let data_offset = self.frame_position()?;
         let mut s = read_latin1_chars_by_count(&mut self.reader, u64::from(len))?;
         if s.ends_with('\0') {
             s.pop();
         }
-        self.compact_latin1_strings_by_offset
+        self.indexed_latin1_strings_by_offset
             .insert(data_offset, s.clone());
 
         if paired {
@@ -227,10 +226,10 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         Ok(s)
     }
 
-    fn read_compact_latin1_string_reference(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_latin1_string_reference(&mut self, paired: bool) -> Result<String> {
         let offset = self.reader.read_u32::<LittleEndian>()?;
         let s = self
-            .compact_latin1_strings_by_offset
+            .indexed_latin1_strings_by_offset
             .get(&offset)
             .ok_or(Error::RefIndexOutOfBounds)?
             .clone();
@@ -242,7 +241,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         Ok(s)
     }
 
-    fn read_compact_utf32_string_definition(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_utf32_string_definition(&mut self, paired: bool) -> Result<String> {
         let byte_len = self.reader.read_u32::<LittleEndian>()?;
         if byte_len % 4 != 0 {
             return Err(Error::StringLengthMismatch {
@@ -260,12 +259,12 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 break;
             }
             let ch = char::from_u32(codepoint).ok_or_else(|| {
-                Error::Message(format!("Invalid compact UTF-32 codepoint: {codepoint:#x}"))
+                Error::Message(format!("Invalid indexed UTF-32 codepoint: {codepoint:#x}"))
             })?;
             s.push(ch);
         }
 
-        self.compact_utf32_strings_by_offset
+        self.indexed_utf32_strings_by_offset
             .insert(data_offset, s.clone());
 
         if paired {
@@ -275,10 +274,10 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         Ok(s)
     }
 
-    fn read_compact_utf32_string_reference(&mut self, paired: bool) -> Result<String> {
+    fn read_indexed_utf32_string_reference(&mut self, paired: bool) -> Result<String> {
         let offset = self.reader.read_u32::<LittleEndian>()?;
         let s = self
-            .compact_utf32_strings_by_offset
+            .indexed_utf32_strings_by_offset
             .get(&offset)
             .ok_or(Error::RefIndexOutOfBounds)?
             .clone();
@@ -290,15 +289,15 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         Ok(s)
     }
 
-    fn read_blob(&mut self, compact: bool) -> Result<BinaryField> {
+    fn read_blob(&mut self, indexed: bool) -> Result<BinaryField> {
         let marker = self.reader.read_u8()?;
-        let (marker, description, len) = if compact {
+        let (marker, description, len) = if indexed {
             let (marker, description) = match RtonTag::try_from(marker) {
-                Ok(RtonTag::CompactLatin1StringDefinition) => {
-                    (0, Some(self.read_compact_latin1_string_definition(false)?))
+                Ok(RtonTag::IndexedLatin1StringDefinition) => {
+                    (0, Some(self.read_indexed_latin1_string_definition(false)?))
                 }
-                Ok(RtonTag::CompactLatin1StringReference) => {
-                    (0, Some(self.read_compact_latin1_string_reference(false)?))
+                Ok(RtonTag::IndexedLatin1StringReference) => {
+                    (0, Some(self.read_indexed_latin1_string_reference(false)?))
                 }
                 _ => (marker, None),
             };
@@ -426,8 +425,8 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 visitor.visit_string(s)
             }
 
-            RtonTag::BinaryBlob | RtonTag::CompactBinaryBlob => {
-                let field = self.read_blob(tag == RtonTag::CompactBinaryBlob)?;
+            RtonTag::BinaryBlob | RtonTag::IndexedBinaryBlob => {
+                let field = self.read_blob(tag == RtonTag::IndexedBinaryBlob)?;
                 if typed && !field.is_canonical() {
                     payload::visit_field(field, visitor)
                 } else {
@@ -435,51 +434,51 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                 }
             }
 
-            RtonTag::Rtid | RtonTag::CompactRtid | RtonTag::RtidNull => {
+            RtonTag::Rtid | RtonTag::IndexedRtid | RtonTag::RtidNull => {
                 rtid::visit(&mut self.reader, tag, typed, visitor)
             }
 
             RtonTag::ArrayBegin => self.read_array(false, visitor),
-            RtonTag::CompactArrayBegin => self.read_array(true, visitor),
-            RtonTag::ObjectBegin | RtonTag::CompactObjectBegin => {
+            RtonTag::IndexedArrayBegin => self.read_array(true, visitor),
+            RtonTag::ObjectBegin | RtonTag::IndexedObjectBegin => {
                 visitor.visit_map(RtonMapAccess::new(self))
             }
 
-            RtonTag::CompactBoolean => {
+            RtonTag::IndexedBoolean => {
                 let b = self.reader.read_u8()?;
                 visitor.visit_bool(b != 0)
             }
 
-            RtonTag::CompactLatin1StringDefinition => {
-                let s = self.read_compact_latin1_string_definition(false)?;
+            RtonTag::IndexedLatin1StringDefinition => {
+                let s = self.read_indexed_latin1_string_definition(false)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactLatin1StringReference => {
-                let s = self.read_compact_latin1_string_reference(false)?;
+            RtonTag::IndexedLatin1StringReference => {
+                let s = self.read_indexed_latin1_string_reference(false)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactUtf32StringDefinition => {
-                let s = self.read_compact_utf32_string_definition(false)?;
+            RtonTag::IndexedUtf32StringDefinition => {
+                let s = self.read_indexed_utf32_string_definition(false)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactUtf32StringReference => {
-                let s = self.read_compact_utf32_string_reference(false)?;
+            RtonTag::IndexedUtf32StringReference => {
+                let s = self.read_indexed_utf32_string_reference(false)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactLatin1StringDefinitionWithValueOffset => {
-                let s = self.read_compact_latin1_string_definition(true)?;
+            RtonTag::IndexedLatin1StringDefinitionWithValueOffset => {
+                let s = self.read_indexed_latin1_string_definition(true)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactLatin1StringReferenceWithValueOffset => {
-                let s = self.read_compact_latin1_string_reference(true)?;
+            RtonTag::IndexedLatin1StringReferenceWithValueOffset => {
+                let s = self.read_indexed_latin1_string_reference(true)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactUtf32StringDefinitionWithValueOffset => {
-                let s = self.read_compact_utf32_string_definition(true)?;
+            RtonTag::IndexedUtf32StringDefinitionWithValueOffset => {
+                let s = self.read_indexed_utf32_string_definition(true)?;
                 visitor.visit_string(s)
             }
-            RtonTag::CompactUtf32StringReferenceWithValueOffset => {
-                let s = self.read_compact_utf32_string_reference(true)?;
+            RtonTag::IndexedUtf32StringReferenceWithValueOffset => {
+                let s = self.read_indexed_utf32_string_reference(true)?;
                 visitor.visit_string(s)
             }
             _ => Err(Error::UnknownTag(tag_byte)),
@@ -530,14 +529,14 @@ impl<'de, R: Read + Seek> de::Deserializer<'de> for &mut Deserializer<'de, R> {
             // A frame always starts with an object, even for Option<T>.
             return visitor.visit_some(self);
         }
-        // PvZ2 represents JSON null as RtidNull (0x84).  The compact
-        // transcode path rewrites that as CompactRtid + Null (0xBA 0x00).
+        // PvZ2 represents JSON null as RtidNull (0x84).  The indexed
+        // transcode path rewrites that as IndexedRtid + Null (0xBA 0x00).
         let tag = self.peek_tag()?;
         if tag == RtonTag::RtidNull as u8 {
             self.take_tag()?;
             return visitor.visit_none();
         }
-        if tag == RtonTag::Rtid as u8 || tag == RtonTag::CompactRtid as u8 {
+        if tag == RtonTag::Rtid as u8 || tag == RtonTag::IndexedRtid as u8 {
             if self.reader.read_u8()? == RtidPayloadTag::Null as u8 {
                 self.take_tag()?;
                 return visitor.visit_none();

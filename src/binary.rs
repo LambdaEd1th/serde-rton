@@ -40,10 +40,10 @@ impl Serialize for BinaryBlob {
 ///
 /// Its editable extension `$BINARY("0102", 2, 0, "696D67")` stores the raw
 /// bytes, length, standard marker and Latin-1 description (here `img`) in hex.
-/// The last argument is `null` for an unrecognized Compact description tag.
+/// The last argument is `null` for an unrecognized Indexed description tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BinaryField {
-    /// Standard marker, or the original Compact tag when `description` is absent.
+    /// Standard marker, or the original Indexed tag when `description` is absent.
     pub(crate) marker: u8,
     /// Text stored separately from the payload. An empty description is valid.
     pub(crate) description: Option<String>,
@@ -52,7 +52,7 @@ pub struct BinaryField {
 }
 
 impl BinaryField {
-    /// Build a standard block. Compact can encode its description and bytes
+    /// Build a standard block. Indexed can encode its description and bytes
     /// but has no place for a nonzero standard marker.
     pub fn new(marker: u8, description: String, data: BinaryBlob) -> Result<Self, Error> {
         if description.chars().any(|c| c as u32 > 255) {
@@ -67,12 +67,12 @@ impl BinaryField {
         })
     }
 
-    /// Standard marker, or the Compact subtag for an opaque block.
+    /// Standard marker, or the Indexed subtag for an opaque block.
     pub fn marker(&self) -> u8 {
         self.marker
     }
 
-    /// Original Latin-1 description. Unknown Compact subtags have none.
+    /// Original Latin-1 description. Unknown Indexed subtags have none.
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
@@ -92,11 +92,11 @@ impl BinaryField {
     }
 
     pub(crate) fn check_opaque_tag(marker: u8) -> Result<(), Error> {
-        if marker == RtonTag::CompactLatin1StringDefinition as u8
-            || marker == RtonTag::CompactLatin1StringReference as u8
+        if marker == RtonTag::IndexedLatin1StringDefinition as u8
+            || marker == RtonTag::IndexedLatin1StringReference as u8
         {
             return Err(Error::InvalidBinaryBlob(
-                "Compact description required".into(),
+                "Indexed description required".into(),
             ));
         }
         Ok(())
@@ -110,7 +110,7 @@ impl Serialize for BinaryField {
         }
         let description = self.description.as_ref().ok_or_else(|| {
             serde::ser::Error::custom(
-                "Unknown Compact binary tag cannot be written as standard RTON",
+                "Unknown Indexed binary tag cannot be written as standard RTON",
             )
         })?;
         serializer.serialize_newtype_struct(FIELD, &(self.marker, description, &self.data))

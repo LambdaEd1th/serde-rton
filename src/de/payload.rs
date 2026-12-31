@@ -17,7 +17,7 @@ impl<'de> SeqAccess<'de> for BlockFields {
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
         if self.index == 2 && self.field.description.is_none() {
-            self.index = 3; // Opaque Compact block.
+            self.index = 3; // Opaque Indexed block.
         }
         let index = self.index;
         self.index += 1;
@@ -26,7 +26,7 @@ impl<'de> SeqAccess<'de> for BlockFields {
                 let tag = if self.field.description.is_some() {
                     RtonTag::BinaryBlob
                 } else {
-                    RtonTag::CompactBinaryBlob
+                    RtonTag::IndexedBinaryBlob
                 };
                 seed.deserialize((tag as u8).into_deserializer())
             }
@@ -72,7 +72,7 @@ pub(crate) fn decode<'de, D: de::Deserializer<'de>>(
             }
 
             let byte: u8 = field(&mut seq)?;
-            if byte == RtonTag::BinaryBlob as u8 || byte == RtonTag::CompactBinaryBlob as u8 {
+            if byte == RtonTag::BinaryBlob as u8 || byte == RtonTag::IndexedBinaryBlob as u8 {
                 let marker = field(&mut seq)?;
                 let description = if byte == RtonTag::BinaryBlob as u8 {
                     Some(field(&mut seq)?)

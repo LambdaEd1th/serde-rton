@@ -89,14 +89,14 @@ pub use varint::{DirectStr, VarInt};
 pub use crypto::{decrypt_data, encrypt_data};
 pub use de::{Deserializer, from_bytes, from_reader};
 pub use ser::{
-    Serializer, decode_and_compact, to_bytes, to_compact_bytes, to_compact_writer, to_writer,
-    transcode_to_compact,
+    Serializer, decode_and_index, to_bytes, to_indexed_bytes, to_indexed_writer, to_writer,
+    transcode_to_indexed,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tags::{COMPACT_FILE_VERSION, FILE_FOOTER, FILE_HEADER, STANDARD_FILE_VERSION};
+    use crate::tags::{FILE_FOOTER, FILE_HEADER, INDEXED_FILE_VERSION, STANDARD_FILE_VERSION};
     use serde::{Deserialize, Serialize};
     use std::io::Cursor;
     use std::str::FromStr;
@@ -157,8 +157,8 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn compact_file_prefix() -> Vec<u8> {
-        compact_file_prefix_with_version(COMPACT_FILE_VERSION)
+    fn indexed_file_prefix() -> Vec<u8> {
+        indexed_file_prefix_with_version(INDEXED_FILE_VERSION)
     }
 
     fn standard_file_prefix() -> Vec<u8> {
@@ -168,14 +168,14 @@ mod tests {
         bytes
     }
 
-    fn compact_file_prefix_with_version(version: u32) -> Vec<u8> {
+    fn indexed_file_prefix_with_version(version: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(FILE_HEADER);
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes
     }
 
-    fn finish_compact_file(bytes: &mut Vec<u8>) {
+    fn finish_indexed_file(bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(FILE_FOOTER);
     }
 
@@ -191,11 +191,11 @@ mod tests {
         }
     }
 
-    fn push_compact_latin1_def(bytes: &mut Vec<u8>, value: &str, paired: bool) -> u32 {
+    fn push_indexed_latin1_def(bytes: &mut Vec<u8>, value: &str, paired: bool) -> u32 {
         bytes.push(if paired {
-            RtonTag::CompactLatin1StringDefinitionWithValueOffset as u8
+            RtonTag::IndexedLatin1StringDefinitionWithValueOffset as u8
         } else {
-            RtonTag::CompactLatin1StringDefinition as u8
+            RtonTag::IndexedLatin1StringDefinition as u8
         });
         push_u32(bytes, value.chars().count() as u32 + 1);
         let data_offset = bytes.len() as u32;
@@ -210,11 +210,11 @@ mod tests {
         data_offset
     }
 
-    fn push_compact_latin1_ref(bytes: &mut Vec<u8>, offset: u32, paired: bool) {
+    fn push_indexed_latin1_ref(bytes: &mut Vec<u8>, offset: u32, paired: bool) {
         bytes.push(if paired {
-            RtonTag::CompactLatin1StringReferenceWithValueOffset as u8
+            RtonTag::IndexedLatin1StringReferenceWithValueOffset as u8
         } else {
-            RtonTag::CompactLatin1StringReference as u8
+            RtonTag::IndexedLatin1StringReference as u8
         });
         push_u32(bytes, offset);
         if paired {
@@ -222,11 +222,11 @@ mod tests {
         }
     }
 
-    fn push_compact_utf32_def(bytes: &mut Vec<u8>, value: &str, paired: bool) -> u32 {
+    fn push_indexed_utf32_def(bytes: &mut Vec<u8>, value: &str, paired: bool) -> u32 {
         bytes.push(if paired {
-            RtonTag::CompactUtf32StringDefinitionWithValueOffset as u8
+            RtonTag::IndexedUtf32StringDefinitionWithValueOffset as u8
         } else {
-            RtonTag::CompactUtf32StringDefinition as u8
+            RtonTag::IndexedUtf32StringDefinition as u8
         });
         push_u32(bytes, (value.chars().count() as u32 + 1) * 4);
         let data_offset = bytes.len() as u32;
@@ -240,11 +240,11 @@ mod tests {
         data_offset
     }
 
-    fn push_compact_utf32_ref(bytes: &mut Vec<u8>, offset: u32, paired: bool) {
+    fn push_indexed_utf32_ref(bytes: &mut Vec<u8>, offset: u32, paired: bool) {
         bytes.push(if paired {
-            RtonTag::CompactUtf32StringReferenceWithValueOffset as u8
+            RtonTag::IndexedUtf32StringReferenceWithValueOffset as u8
         } else {
-            RtonTag::CompactUtf32StringReference as u8
+            RtonTag::IndexedUtf32StringReference as u8
         });
         push_u32(bytes, offset);
         if paired {
@@ -411,32 +411,32 @@ mod tests {
     }
 
     #[test]
-    fn test_header_accepts_compact_version_with_compact_root() {
-        let mut bytes = compact_file_prefix_with_version(0x0001_0001);
-        bytes.push(RtonTag::CompactObjectBegin as u8);
+    fn test_header_accepts_indexed_version_with_indexed_root() {
+        let mut bytes = indexed_file_prefix_with_version(0x0001_0001);
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact version should decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed version should decode");
         assert_eq!(decoded, Value::Object(Vec::new()));
     }
 
     #[test]
-    fn test_compact_version_requires_compact_root() {
-        let mut bytes = compact_file_prefix_with_version(0x0001_0001);
+    fn test_indexed_version_requires_indexed_root() {
+        let mut bytes = indexed_file_prefix_with_version(0x0001_0001);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let error = from_bytes::<Value>(&bytes).expect_err("compact version should reject");
+        let error = from_bytes::<Value>(&bytes).expect_err("indexed version should reject");
         assert!(matches!(error, Error::Message(_)));
     }
 
     #[test]
     fn test_header_rejects_version_high_word_above_one() {
-        let mut bytes = compact_file_prefix_with_version(0x0002_0001);
-        bytes.push(RtonTag::CompactObjectBegin as u8);
+        let mut bytes = indexed_file_prefix_with_version(0x0002_0001);
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
         let error = from_bytes::<Value>(&bytes).expect_err("version should reject");
         assert!(matches!(error, Error::Message(_)));
@@ -497,12 +497,12 @@ mod tests {
     #[test]
     fn test_removed_signed_alt_varint_tags_are_rejected() {
         for tag in [0x29, 0x49] {
-            let mut bytes = compact_file_prefix_with_version(STANDARD_FILE_VERSION);
+            let mut bytes = indexed_file_prefix_with_version(STANDARD_FILE_VERSION);
             push_standard_latin1_def(&mut bytes, "old");
             bytes.push(tag);
             bytes.push(0);
             bytes.push(RtonTag::ObjectEnd as u8);
-            finish_compact_file(&mut bytes);
+            finish_indexed_file(&mut bytes);
 
             let error = from_bytes::<Value>(&bytes).expect_err("removed tag should be rejected");
             assert!(matches!(error, Error::UnknownTag(t) if t == tag));
@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn test_small_positive_i32_uses_compact_signed_positive_tag() {
+    fn test_small_positive_i32_uses_raw_varint_tag() {
         let bytes = to_bytes(&123i32).expect("Serialization failed");
 
         assert_eq!(payload_tag(&bytes), RtonTag::RawVarInt32 as u8);
@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn test_small_positive_i64_uses_compact_signed_positive_tag() {
+    fn test_small_positive_i64_uses_raw_varint_tag() {
         let bytes = to_bytes(&123i64).expect("Serialization failed");
 
         assert_eq!(payload_tag(&bytes), RtonTag::RawVarInt64 as u8);
@@ -566,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn test_signed_fields_round_trip_with_compact_tags() {
+    fn test_signed_fields_round_trip_with_adaptive_tags() {
         let original = SignedFields {
             small_i32: 123,
             negative_i32: -1,
@@ -584,7 +584,7 @@ mod tests {
     // ——— Adaptive unsigned integer encoding ———
 
     #[test]
-    fn test_small_u32_uses_compact_alt_tag() {
+    fn test_small_u32_uses_unsigned_varint_tag() {
         // 300 fits in 2 varint bytes (< 4) → should use 0x28 (UnsignedVarInt32)
         let bytes = to_bytes(&300u32).expect("Serialization failed");
         assert_eq!(payload_tag(&bytes), RtonTag::UnsignedVarInt32 as u8);
@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn test_small_u64_uses_compact_alt_tag() {
+    fn test_small_u64_uses_unsigned_varint_tag() {
         // 300 fits in 2 varint bytes (< 8) → should use 0x48 (UnsignedVarInt64)
         let bytes = to_bytes(&300u64).expect("Serialization failed");
         assert_eq!(payload_tag(&bytes), RtonTag::UnsignedVarInt64 as u8);
@@ -612,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unsigned_fields_round_trip_with_compact_tags() {
+    fn test_unsigned_fields_round_trip_with_adaptive_tags() {
         let original = UnsignedFields {
             small_u32: 300,
             large_u32: 1 << 28,
@@ -718,15 +718,15 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_latin1_strings_encode_chars_as_single_bytes() {
+    fn test_indexed_latin1_strings_encode_chars_as_single_bytes() {
         let latin1 = "\u{00e9}".to_string();
         let original = Value::Object(vec![("v".to_string(), Value::String(latin1))]);
-        let bytes = to_compact_bytes(&original).expect("Compact serialization failed");
+        let bytes = to_indexed_bytes(&original).expect("Indexed serialization failed");
 
         assert!(
             bytes.windows(7).any(|w| w
                 == [
-                    RtonTag::CompactLatin1StringDefinition as u8,
+                    RtonTag::IndexedLatin1StringDefinition as u8,
                     2,
                     0,
                     0,
@@ -734,18 +734,18 @@ mod tests {
                     0xe9,
                     0,
                 ]),
-            "Latin-1 compact string should use the B0 Latin-1 payload path"
+            "Latin-1 indexed string should use the B0 Latin-1 payload path"
         );
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
         assert_eq!(decoded, original);
     }
 
     #[test]
     fn test_binary_blob_marker_and_length_are_lenient() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "bin", false);
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "bin", false);
         bytes.push(RtonTag::BinaryBlob as u8);
         bytes.push(1);
         bytes.push(4);
@@ -753,7 +753,7 @@ mod tests {
         bytes.push(2);
         bytes.extend_from_slice(&[0xaa, 0xbb]);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
         let decoded = from_bytes::<Value>(&bytes).expect("marker should be preserved");
         assert_eq!(
@@ -768,9 +768,9 @@ mod tests {
             )])
         );
 
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "bin", false);
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "bin", false);
         bytes.push(RtonTag::BinaryBlob as u8);
         bytes.push(0);
         bytes.push(4);
@@ -778,7 +778,7 @@ mod tests {
         bytes.push(3);
         bytes.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
         let decoded = from_bytes::<Value>(&bytes).expect("raw length is independent");
         assert_eq!(
@@ -795,31 +795,31 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_rtid_zero_deserializes_as_none() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "a", false);
-        bytes.push(RtonTag::CompactRtid as u8);
+    fn test_indexed_rtid_zero_deserializes_as_none() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "a", false);
+        bytes.push(RtonTag::IndexedRtid as u8);
         bytes.push(RtidPayloadTag::Null as u8);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<OptionalRtidField>(&bytes).expect("compact option decode");
+        let decoded = from_bytes::<OptionalRtidField>(&bytes).expect("indexed option decode");
         assert_eq!(decoded, OptionalRtidField { a: None });
     }
 
     #[test]
-    fn test_compact_latin1_strings_reference_payload_offsets() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "first", false);
-        let value_offset = push_compact_latin1_def(&mut bytes, "hello", false);
-        push_compact_latin1_def(&mut bytes, "second", false);
-        push_compact_latin1_ref(&mut bytes, value_offset, false);
+    fn test_indexed_latin1_strings_reference_payload_offsets() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "first", false);
+        let value_offset = push_indexed_latin1_def(&mut bytes, "hello", false);
+        push_indexed_latin1_def(&mut bytes, "second", false);
+        push_indexed_latin1_ref(&mut bytes, value_offset, false);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
 
         assert_eq!(
             decoded,
@@ -831,17 +831,17 @@ mod tests {
     }
 
     #[test]
-    fn test_paired_compact_latin1_strings_consume_aux_offsets() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "first", false);
-        let value_offset = push_compact_latin1_def(&mut bytes, "hello", true);
-        push_compact_latin1_def(&mut bytes, "second", false);
-        push_compact_latin1_ref(&mut bytes, value_offset, true);
+    fn test_paired_indexed_latin1_strings_consume_aux_offsets() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "first", false);
+        let value_offset = push_indexed_latin1_def(&mut bytes, "hello", true);
+        push_indexed_latin1_def(&mut bytes, "second", false);
+        push_indexed_latin1_ref(&mut bytes, value_offset, true);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
 
         assert_eq!(
             decoded,
@@ -853,17 +853,17 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_wide_strings_are_utf32_payloads() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "first", false);
-        let value_offset = push_compact_utf32_def(&mut bytes, "\u{82bd}", false);
-        push_compact_latin1_def(&mut bytes, "second", false);
-        push_compact_utf32_ref(&mut bytes, value_offset, false);
+    fn test_indexed_wide_strings_are_utf32_payloads() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "first", false);
+        let value_offset = push_indexed_utf32_def(&mut bytes, "\u{82bd}", false);
+        push_indexed_latin1_def(&mut bytes, "second", false);
+        push_indexed_utf32_ref(&mut bytes, value_offset, false);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
 
         assert_eq!(
             decoded,
@@ -875,22 +875,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unterminated_compact_array_even_with_zero_offsets() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "arr", false);
-        bytes.push(RtonTag::CompactArrayBegin as u8);
+    fn rejects_unterminated_indexed_array_even_with_zero_offsets() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "arr", false);
+        bytes.push(RtonTag::IndexedArrayBegin as u8);
         bytes.push(RtonTag::ArrayCapacity as u8);
         push_u32(&mut bytes, 2);
         push_u32(&mut bytes, 0);
         push_u32(&mut bytes, 0);
         push_u32(&mut bytes, 0);
-        bytes.push(RtonTag::CompactBoolean as u8);
+        bytes.push(RtonTag::IndexedBoolean as u8);
         bytes.push(1);
-        bytes.push(RtonTag::CompactBoolean as u8);
+        bytes.push(RtonTag::IndexedBoolean as u8);
         bytes.push(0);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
         assert!(matches!(
             from_bytes::<Value>(&bytes),
@@ -899,11 +899,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_array_validates_nonzero_offsets() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "arr", false);
-        bytes.push(RtonTag::CompactArrayBegin as u8);
+    fn test_indexed_array_validates_nonzero_offsets() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "arr", false);
+        bytes.push(RtonTag::IndexedArrayBegin as u8);
         bytes.push(RtonTag::ArrayCapacity as u8);
         push_u32(&mut bytes, 2);
 
@@ -913,21 +913,21 @@ mod tests {
         push_u32(&mut bytes, 0);
 
         let first_offset = bytes.len() as u32;
-        bytes.push(RtonTag::CompactBoolean as u8);
+        bytes.push(RtonTag::IndexedBoolean as u8);
         bytes.push(1);
         let second_offset = bytes.len() as u32;
-        bytes.push(RtonTag::CompactBoolean as u8);
+        bytes.push(RtonTag::IndexedBoolean as u8);
         bytes.push(0);
         bytes.push(RtonTag::ArrayEnd as u8);
         let end_offset = bytes.len() as u32;
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
         patch_u32(&mut bytes, table_pos, first_offset);
         patch_u32(&mut bytes, table_pos + 4, second_offset);
         patch_u32(&mut bytes, table_pos + 8, end_offset);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
         assert_eq!(
             decoded,
             Value::Object(vec![(
@@ -942,18 +942,18 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_binary_blob_uses_hex_string_and_raw_length() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "bin", false);
-        bytes.push(RtonTag::CompactBinaryBlob as u8);
-        push_compact_latin1_def(&mut bytes, "0A0B", false);
+    fn test_indexed_binary_blob_uses_hex_string_and_raw_length() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "bin", false);
+        bytes.push(RtonTag::IndexedBinaryBlob as u8);
+        push_indexed_latin1_def(&mut bytes, "0A0B", false);
         push_u32(&mut bytes, 2);
         bytes.extend_from_slice(&[0xaa, 0xbb]);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
 
         assert_eq!(
             decoded,
@@ -969,18 +969,18 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_binary_blob_declared_length_is_lenient() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "bin", false);
-        bytes.push(RtonTag::CompactBinaryBlob as u8);
-        push_compact_latin1_def(&mut bytes, "0A0B", false);
+    fn test_indexed_binary_blob_declared_length_is_lenient() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "bin", false);
+        bytes.push(RtonTag::IndexedBinaryBlob as u8);
+        push_indexed_latin1_def(&mut bytes, "0A0B", false);
         push_u32(&mut bytes, 3);
         bytes.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
 
         assert_eq!(
             decoded,
@@ -996,18 +996,18 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_binary_blob_preserves_unknown_inner_tag() {
-        let mut bytes = compact_file_prefix();
-        bytes.push(RtonTag::CompactObjectBegin as u8);
-        push_compact_latin1_def(&mut bytes, "bin", false);
-        bytes.push(RtonTag::CompactBinaryBlob as u8);
+    fn test_indexed_binary_blob_preserves_unknown_inner_tag() {
+        let mut bytes = indexed_file_prefix();
+        bytes.push(RtonTag::IndexedObjectBegin as u8);
+        push_indexed_latin1_def(&mut bytes, "bin", false);
+        bytes.push(RtonTag::IndexedBinaryBlob as u8);
         bytes.push(0xcc);
         push_u32(&mut bytes, 2);
         bytes.extend_from_slice(&[0xaa, 0xbb]);
         bytes.push(RtonTag::ObjectEnd as u8);
-        finish_compact_file(&mut bytes);
+        finish_indexed_file(&mut bytes);
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
 
         assert_eq!(
             decoded,
@@ -1023,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_writer_emits_runtime_tags() {
+    fn test_indexed_writer_emits_runtime_tags() {
         let original = Value::Object(vec![
             ("flag".to_string(), Value::Bool(true)),
             (
@@ -1046,37 +1046,37 @@ mod tests {
             ),
         ]);
 
-        let bytes = to_compact_bytes(&original).expect("compact serialization failed");
-        assert_eq!(read_u32(&bytes, FILE_HEADER.len()), COMPACT_FILE_VERSION);
+        let bytes = to_indexed_bytes(&original).expect("indexed serialization failed");
+        assert_eq!(read_u32(&bytes, FILE_HEADER.len()), INDEXED_FILE_VERSION);
         let body = &bytes[FILE_HEADER.len() + 4..bytes.len() - FILE_FOOTER.len()];
 
-        assert!(body.contains(&(RtonTag::CompactObjectBegin as u8)));
-        assert!(body.contains(&(RtonTag::CompactArrayBegin as u8)));
-        assert!(body.contains(&(RtonTag::CompactBoolean as u8)));
-        assert!(body.contains(&(RtonTag::CompactBinaryBlob as u8)));
-        assert!(body.contains(&(RtonTag::CompactRtid as u8)));
-        assert!(body.contains(&(RtonTag::CompactLatin1StringReference as u8)));
-        assert!(body.contains(&(RtonTag::CompactLatin1StringDefinitionWithValueOffset as u8)));
+        assert!(body.contains(&(RtonTag::IndexedObjectBegin as u8)));
+        assert!(body.contains(&(RtonTag::IndexedArrayBegin as u8)));
+        assert!(body.contains(&(RtonTag::IndexedBoolean as u8)));
+        assert!(body.contains(&(RtonTag::IndexedBinaryBlob as u8)));
+        assert!(body.contains(&(RtonTag::IndexedRtid as u8)));
+        assert!(body.contains(&(RtonTag::IndexedLatin1StringReference as u8)));
+        assert!(body.contains(&(RtonTag::IndexedLatin1StringDefinitionWithValueOffset as u8)));
 
-        let decoded = from_bytes::<Value>(&bytes).expect("compact decode");
+        let decoded = from_bytes::<Value>(&bytes).expect("indexed decode");
         assert_eq!(decoded, original);
     }
 
     #[test]
-    fn test_compact_writer_uses_paired_key_aux_offsets() {
+    fn test_indexed_writer_uses_paired_key_aux_offsets() {
         let original = Value::Object(vec![
             ("flag".to_string(), Value::Bool(true)),
             ("flag".to_string(), Value::Bool(false)),
         ]);
 
-        let bytes = to_compact_bytes(&original).expect("compact serialization failed");
+        let bytes = to_indexed_bytes(&original).expect("indexed serialization failed");
         let mut pos = FILE_HEADER.len() + 4;
-        assert_eq!(bytes[pos], RtonTag::CompactObjectBegin as u8);
+        assert_eq!(bytes[pos], RtonTag::IndexedObjectBegin as u8);
         pos += 1;
 
         assert_eq!(
             bytes[pos],
-            RtonTag::CompactLatin1StringDefinitionWithValueOffset as u8
+            RtonTag::IndexedLatin1StringDefinitionWithValueOffset as u8
         );
         pos += 1;
         assert_eq!(read_u32(&bytes, pos), 5);
@@ -1086,20 +1086,20 @@ mod tests {
         pos += 5;
         let first_aux = read_u32(&bytes, pos);
         pos += 4;
-        assert_eq!(bytes[pos], RtonTag::CompactBoolean as u8);
+        assert_eq!(bytes[pos], RtonTag::IndexedBoolean as u8);
         pos += 2;
         assert_eq!(first_aux, pos as u32);
 
         assert_eq!(
             bytes[pos],
-            RtonTag::CompactLatin1StringReferenceWithValueOffset as u8
+            RtonTag::IndexedLatin1StringReferenceWithValueOffset as u8
         );
         pos += 1;
         assert_eq!(read_u32(&bytes, pos), payload_offset);
         pos += 4;
         let second_aux = read_u32(&bytes, pos);
         pos += 4;
-        assert_eq!(bytes[pos], RtonTag::CompactBoolean as u8);
+        assert_eq!(bytes[pos], RtonTag::IndexedBoolean as u8);
         pos += 2;
         assert_eq!(second_aux, pos as u32);
     }

@@ -7,13 +7,13 @@
 use serde::{Deserialize, Serialize, Serializer};
 
 // ============================================================================
-// VarInt — force compact varint encoding for integers
+// VarInt — force variable-length encoding for integers
 // ============================================================================
 
 /// Wrapper that forces VarInt encoding for integer fields.
 ///
 /// Without this wrapper, the standard serializer chooses between fixed-width
-/// tags and compact VarInt tags adaptively. `VarInt<T>` requests the VarInt
+/// tags and VarInt tags adaptively. `VarInt<T>` requests the VarInt
 /// path explicitly for supported integer types.
 ///
 /// ```

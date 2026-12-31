@@ -1,4 +1,4 @@
-use serde_rton::{Value, from_bytes, to_bytes, to_compact_bytes};
+use serde_rton::{Value, from_bytes, to_bytes, to_indexed_bytes};
 use std::path::{Path, PathBuf};
 
 fn collect_rton_files(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -63,10 +63,10 @@ fn curated_samples_decode_and_round_trip() {
             Err(err) => failures.push(format!("{name}: standard RTON round-trip failed: {err}")),
         }
 
-        match to_compact_bytes(&value).and_then(|bytes| from_bytes::<Value>(&bytes)) {
+        match to_indexed_bytes(&value).and_then(|bytes| from_bytes::<Value>(&bytes)) {
             Ok(decoded) if decoded == value => {}
-            Ok(_) => failures.push(format!("{name}: compact RTON semantic mismatch")),
-            Err(err) => failures.push(format!("{name}: compact RTON round-trip failed: {err}")),
+            Ok(_) => failures.push(format!("{name}: indexed RTON semantic mismatch")),
+            Err(err) => failures.push(format!("{name}: indexed RTON round-trip failed: {err}")),
         }
 
         match serde_json::to_string(&value)

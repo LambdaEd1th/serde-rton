@@ -1,8 +1,7 @@
 //! RTON serialization.
 //!
-//! [`to_bytes`] and [`to_writer`] write standard RTON files. [`to_compact_bytes`]
-//! and [`to_compact_writer`] write PvZ2's compact runtime RTON form from a
-//! semantic [`crate::Value`] tree.
+//! [`to_bytes`] and [`to_writer`] write standard RTON files. [`to_indexed_bytes`]
+//! and [`to_indexed_writer`] write Indexed RTON from a [`crate::Value`] tree.
 
 use byteorder::{LittleEndian, WriteBytesExt};
 use integer_encoding::VarIntWriter;
@@ -12,10 +11,10 @@ use std::io::Write;
 
 use crate::error::{Error, Result};
 use crate::tags::{FILE_FOOTER, FILE_HEADER, RtonTag, STANDARD_FILE_VERSION};
-pub(crate) mod compact;
+pub(crate) mod indexed;
 mod key;
 use crate::frame::Style;
-pub use compact::{decode_and_compact, to_compact_bytes, to_compact_writer, transcode_to_compact};
+pub use indexed::{decode_and_index, to_indexed_bytes, to_indexed_writer, transcode_to_indexed};
 
 // === Helper Functions for String Writing ===
 
@@ -326,7 +325,7 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
             self.writer.write_u8(RtonTag::U32Zero as u8)?;
         } else {
             let raw_len = varint_len_u32(v);
-            // Adaptive: use compact varint (0x28) when it saves space,
+            // Adaptive: use a varint (0x28) when it saves space,
             // otherwise fixed-width (0x26).  This matches PvZ2's dedicated
             // unsigned writer (verified against ARM64 binary).
             if raw_len >= 4 {
@@ -379,7 +378,7 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
             self.writer.write_u8(RtonTag::U64Zero as u8)?;
         } else {
             let raw_len = varint_len_u64(v);
-            // Adaptive: use compact varint (0x48) when it saves space,
+            // Adaptive: use a varint (0x48) when it saves space,
             // otherwise fixed-width (0x46).  Matches PvZ2's dedicated
             // unsigned writer.
             if raw_len >= 8 {

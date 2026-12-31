@@ -83,7 +83,7 @@ pub enum Value {
     String(String),
     /// Binary blob value.
     Binary(BinaryBlob),
-    /// Block with a nonstandard marker, description or Compact subtag.
+    /// Block with a nonstandard marker, description or Indexed subtag.
     BinaryField(Box<BinaryField>),
     /// Resource type identifier.
     Rtid(Rtid),

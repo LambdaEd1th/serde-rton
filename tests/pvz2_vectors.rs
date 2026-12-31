@@ -1,6 +1,6 @@
 //! Synthetic fields checked against PvZ2 iOS 13.6.3. The enclosing single-key
-//! object is ours. All compact offsets are relative to the start of the frame.
-use serde_rton::{Value, from_bytes, to_bytes, to_compact_bytes};
+//! object is ours. All indexed offsets are relative to the start of the frame.
+use serde_rton::{Value, from_bytes, to_bytes, to_indexed_bytes};
 
 fn hex(text: &str) -> Vec<u8> {
     assert!(text.is_ascii() && text.len().is_multiple_of(2));
@@ -18,7 +18,7 @@ fn standard(field: &[u8]) -> Vec<u8> {
     [&b"RTON\x01\0\0\0\x90\x01k"[..], field, b"\xffDONE"].concat()
 }
 
-fn compact(field: &[u8]) -> Vec<u8> {
+fn indexed(field: &[u8]) -> Vec<u8> {
     let mut frame = b"RTON\x01\0\x01\0\xb8\xb4\x02\0\0\0k\0".to_vec();
     frame.extend_from_slice(&(20 + field.len() as u32).to_le_bytes());
     frame.extend_from_slice(field);
@@ -46,7 +46,7 @@ fn numbers() -> impl Iterator<Item = (Value, Vec<u8>, Vec<u8>)> {
             (
                 object(value),
                 standard(&hex(fields.next().unwrap())),
-                compact(&hex(fields.next().unwrap())),
+                indexed(&hex(fields.next().unwrap())),
             )
         })
 }
@@ -56,7 +56,7 @@ fn explicit_numbers_match_both_client_writers() {
     assert_eq!(numbers().count(), 94);
     for (value, plain, runtime) in numbers() {
         assert_eq!(to_bytes(&value).unwrap(), plain, "{value:?}");
-        assert_eq!(to_compact_bytes(&value).unwrap(), runtime, "{value:?}");
+        assert_eq!(to_indexed_bytes(&value).unwrap(), runtime, "{value:?}");
     }
 }
 
@@ -65,9 +65,37 @@ fn dynamic_transcoding_keeps_integer_widths() {
     for (value, plain, runtime) in numbers() {
         let decoded = from_bytes::<Value>(&plain).unwrap();
         assert_eq!(decoded, value);
-        assert_eq!(to_compact_bytes(&decoded).unwrap(), runtime);
+        assert_eq!(to_indexed_bytes(&decoded).unwrap(), runtime);
         assert_eq!(from_bytes::<Value>(&runtime).unwrap(), value);
     }
+}
+
+#[test]
+fn indexed_writers_match_the_client_frame_for_a_boolean_array() {
+    use serde_rton::{FileVersion, Frame, china, decode_and_index, to_indexed_writer};
+
+    // {"x":[true,false]} has element offsets 38 and 40. Both the array
+    // end slot and the key's value-end offset point just past FE at 43.
+    let standard = hex("52544f4e0100000090017886fd020100feff444f4e45");
+    let indexed = hex(concat!(
+        "52544f4e01000100b8b40200000078002b000000",
+        "b9fd0200000026000000280000002b000000bc01bc00feff444f4e45",
+    ));
+
+    let frame = Frame::from_bytes(&standard).unwrap();
+    assert_eq!(frame.version(), FileVersion::Standard);
+    assert_eq!(frame.to_indexed().unwrap(), indexed);
+    let (tree, bytes) = decode_and_index(&standard).unwrap();
+    assert_eq!(bytes, indexed);
+    assert_eq!(to_bytes(&tree).unwrap(), standard);
+    assert_eq!(to_indexed_bytes(&tree).unwrap(), indexed);
+    let mut output = Vec::new();
+    to_indexed_writer(&mut output, &tree).unwrap();
+    assert_eq!(output, indexed);
+    assert_eq!(china::transcode_to_indexed(&standard).unwrap(), indexed);
+    let loaded = Frame::from_bytes(&indexed).unwrap();
+    assert_eq!(loaded.version(), FileVersion::Indexed);
+    assert_eq!(loaded.value(), &tree);
 }
 
 #[test]
@@ -76,21 +104,21 @@ fn reads_terminated_arrays_with_spare_capacity_and_nested_offsets() {
         let mut fields = row.split('\t');
         let name = fields.next().unwrap();
         let plain = standard(&hex(fields.next().unwrap()));
-        let runtime = compact(&hex(fields.next().unwrap()));
+        let runtime = indexed(&hex(fields.next().unwrap()));
         let value = from_bytes::<Value>(&plain).unwrap();
         assert_eq!(
-            serde_rton::transcode_to_compact(&plain).unwrap(),
+            serde_rton::transcode_to_indexed(&plain).unwrap(),
             runtime,
             "{name}"
         );
         assert_eq!(
-            serde_rton::transcode_to_compact(&runtime).unwrap(),
+            serde_rton::transcode_to_indexed(&runtime).unwrap(),
             runtime,
             "{name}"
         );
         assert_eq!(from_bytes::<Value>(&runtime).unwrap(), value, "{name}");
         if matches!(name, "empty" | "boolean" | "nested") {
-            assert_eq!(to_compact_bytes(&value).unwrap(), runtime, "{name}");
+            assert_eq!(to_indexed_bytes(&value).unwrap(), runtime, "{name}");
         }
     }
 }
@@ -102,12 +130,12 @@ fn raw_ids_put_the_parent_first_on_the_wire() {
         let text = fields.next().unwrap();
         let body = hex(fields.next().unwrap());
         let plain = standard(&[&[0x83][..], &body].concat());
-        let runtime = compact(&[&[0xba][..], &body].concat());
+        let runtime = indexed(&[&[0xba][..], &body].concat());
         let expected = object(Value::Rtid(text.parse().unwrap()));
         assert_eq!(from_bytes::<Value>(&plain).unwrap(), expected);
         assert_eq!(from_bytes::<Value>(&runtime).unwrap(), expected);
         assert_eq!(to_bytes(&expected).unwrap(), plain);
-        assert_eq!(to_compact_bytes(&expected).unwrap(), runtime);
+        assert_eq!(to_indexed_bytes(&expected).unwrap(), runtime);
     }
 }
 
@@ -123,11 +151,11 @@ fn client_json_ids_match_both_subtags() {
         } else {
             standard(&[&[0x83][..], &body].concat())
         };
-        let runtime = compact(&[&[0xba][..], &body].concat());
+        let runtime = indexed(&[&[0xba][..], &body].concat());
         let json = format!(r#"{{"k":"{text}"}}"#);
         let tree: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(to_bytes(&tree).unwrap(), plain, "{name}");
-        assert_eq!(to_compact_bytes(&tree).unwrap(), runtime, "{name}");
+        assert_eq!(to_indexed_bytes(&tree).unwrap(), runtime, "{name}");
         for frame in [plain, runtime] {
             let decoded = from_bytes::<Value>(&frame).unwrap();
             assert_eq!(decoded, tree);
@@ -234,7 +262,7 @@ fn binary_strings_keep_literal_block_syntax_while_text_imports_the_payload() {
     let literal = Value::Object(vec![(label.into(), Value::String(label.into()))]);
     for frame in [
         to_bytes(&literal).unwrap(),
-        to_compact_bytes(&literal).unwrap(),
+        to_indexed_bytes(&literal).unwrap(),
     ] {
         assert_eq!(from_bytes::<Value>(&frame).unwrap(), literal);
     }
@@ -260,7 +288,7 @@ fn binary_subtags_disambiguate_literal_strings_and_raw_ids() {
         parent: "Book".into(),
     };
     let value = object(Value::Rtid(raw.clone()));
-    for data in [to_bytes(&value).unwrap(), to_compact_bytes(&value).unwrap()] {
+    for data in [to_bytes(&value).unwrap(), to_indexed_bytes(&value).unwrap()] {
         assert_eq!(from_bytes::<Value>(&data).unwrap(), value);
         assert_eq!(from_bytes::<Record>(&data).unwrap().k, raw);
     }
@@ -283,8 +311,8 @@ fn prefixed_stream_offsets_are_relative_and_fixed_arrays_consume_the_terminator(
         Value::String("雪".into()),
         Value::String("雪".into()),
     ]));
-    for bytes in [to_bytes(&value).unwrap(), to_compact_bytes(&value).unwrap()] {
-        let next = to_compact_bytes(&nested).unwrap();
+    for bytes in [to_bytes(&value).unwrap(), to_indexed_bytes(&value).unwrap()] {
+        let next = to_indexed_bytes(&nested).unwrap();
         let mut stream = Cursor::new([&b"prefix"[..], &bytes, &next, b"suffix"].concat());
         stream.set_position(6);
         let record: Record = serde_rton::from_reader(&mut stream).unwrap();
@@ -305,14 +333,14 @@ fn excessive_unused_capacity_does_not_require_allocating_the_offset_table() {
         object(Value::Array(vec![]))
     );
     assert!(matches!(
-        serde_rton::transcode_to_compact(&tiny),
+        serde_rton::transcode_to_indexed(&tiny),
         Err(serde_rton::Error::ArrayOverflow)
     ));
 }
 
 #[test]
-fn rejects_inconsistent_compact_offsets_and_incomplete_payloads() {
-    let frame = compact(&hex("b9fd030000002a0000002d0000000000000000000000bc01fe"));
+fn rejects_inconsistent_indexed_offsets_and_incomplete_payloads() {
+    let frame = indexed(&hex("b9fd030000002a0000002d0000000000000000000000bc01fe"));
     for i in [26, 30, 34, 38] {
         let mut invalid = frame.clone();
         invalid[i] += 1;
@@ -324,16 +352,16 @@ fn rejects_inconsistent_compact_offsets_and_incomplete_payloads() {
 }
 
 #[test]
-fn compact_arrays_require_their_own_end_marker() {
+fn indexed_arrays_require_their_own_end_marker() {
     for body in [
         "b9fd000000001e000000",                               // empty
         "b9fd010000002200000024000000bc01",                   // full
         "b9fd01000000220000002d000000b9fd000000002c000000fe", // one FE for two arrays
         "b9fd01000000220000002d000000b9fd000000002d000000fe", // no outer FE
     ] {
-        let frame = compact(&hex(body));
+        let frame = indexed(&hex(body));
         assert!(from_bytes::<Value>(&frame).is_err(), "{body}");
-        assert!(serde_rton::transcode_to_compact(&frame).is_err(), "{body}");
+        assert!(serde_rton::transcode_to_indexed(&frame).is_err(), "{body}");
     }
 }
 
@@ -376,8 +404,8 @@ fn typed_and_generic_ids_share_the_client_text_convention() {
     );
     let row = Row { k: Some(uid) };
     let plain = to_bytes(&row).unwrap();
-    let compact = serde_rton::transcode_to_compact(&plain).unwrap();
-    for source in [plain, compact] {
+    let indexed = serde_rton::transcode_to_indexed(&plain).unwrap();
+    for source in [plain, indexed] {
         assert_eq!(from_bytes::<Row>(&source).unwrap(), row);
         assert_eq!(from_bytes::<Label>(&source).unwrap().k, label);
     }
@@ -399,7 +427,7 @@ fn typed_arrays_and_tuples_use_sequence_framing_outside_rtids() {
     let data = to_bytes(&row).unwrap();
     assert_eq!(from_bytes::<Row>(&data).unwrap(), row);
     assert_eq!(
-        from_bytes::<Row>(&serde_rton::transcode_to_compact(&data).unwrap()).unwrap(),
+        from_bytes::<Row>(&serde_rton::transcode_to_indexed(&data).unwrap()).unwrap(),
         row
     );
 }
@@ -407,24 +435,24 @@ fn typed_arrays_and_tuples_use_sequence_framing_outside_rtids() {
 #[test]
 fn frame_root_must_match_the_version() {
     use serde_rton::{FileVersion, Frame};
-    let data = compact(&[0xbc, 1]);
+    let data = indexed(&[0xbc, 1]);
     assert_eq!(
         FileVersion::from_header(&data).unwrap(),
-        FileVersion::Compact
+        FileVersion::Indexed
     );
-    assert_eq!(FileVersion::Compact.root_offset(0xb8).unwrap(), 9);
+    assert_eq!(FileVersion::Indexed.root_offset(0xb8).unwrap(), 9);
     assert_eq!(FileVersion::Standard.root_offset(0xff).unwrap(), 8);
     assert!(FileVersion::from_header(&data[..7]).is_err());
     for (version, marker) in [
         (FileVersion::Standard, 0x85),
         (FileVersion::Standard, 0xb8),
-        (FileVersion::Compact, 0x85),
-        (FileVersion::Compact, 0x90),
-        (FileVersion::Compact, 0xff),
+        (FileVersion::Indexed, 0x85),
+        (FileVersion::Indexed, 0x90),
+        (FileVersion::Indexed, 0xff),
     ] {
         assert!(version.root_offset(marker).is_err());
         let mut frame = data.clone();
-        frame[6] = u8::from(version == FileVersion::Compact);
+        frame[6] = u8::from(version == FileVersion::Indexed);
         frame[8] = marker;
         assert!(from_bytes::<Value>(&frame).is_err());
         assert!(Frame::from_bytes(&frame).is_err());
@@ -462,7 +490,7 @@ fn keys_are_checked_before_deserializing_into_a_string_or_typed_map() {
     }
     assert!(from_bytes::<BTreeMap<bool, bool>>(b"RTON\x01\0\0\0\x01\0\xffDONE").is_err());
     let value = object(object(Value::Bool(true)));
-    for bytes in [to_bytes(&value).unwrap(), to_compact_bytes(&value).unwrap()] {
+    for bytes in [to_bytes(&value).unwrap(), to_indexed_bytes(&value).unwrap()] {
         assert_eq!(from_bytes::<Value>(&bytes).unwrap(), value);
     }
 }

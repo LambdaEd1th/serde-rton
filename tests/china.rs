@@ -1,10 +1,10 @@
-//! Synthetic, plaintext standard-to-Compact cases from the China iOS
+//! Synthetic, plaintext standard-to-Indexed cases from the China iOS
 //! 4.3.42.3 converter. No game files are needed to run these tests.
 use serde::Deserialize;
 use serde_rton::{
     BinaryBlob, BinaryField, Error, FileVersion, Frame, Rtid, Value,
     china::{self, Issue},
-    from_bytes, to_bytes, to_compact_bytes, transcode_to_compact,
+    from_bytes, to_bytes, to_indexed_bytes, transcode_to_indexed,
 };
 
 fn frame(header: &[u8], body: &str) -> Vec<u8> {
@@ -39,14 +39,14 @@ fn matches_china_converter_and_distinguishes_invalid_framing_from_regional_limit
         if matches!(name, "root/explicit-root" | "root/bare-null-id") {
             assert_eq!(expected, "reject");
             assert!(from_bytes::<Value>(&source).is_err());
-            assert!(transcode_to_compact(&source).is_err());
-            assert!(china::transcode_to_compact(&source).is_err());
+            assert!(transcode_to_indexed(&source).is_err());
+            assert!(china::transcode_to_indexed(&source).is_err());
             continue;
         }
         let tree = from_bytes::<Value>(&source).unwrap();
-        let compact = transcode_to_compact(&source).unwrap();
-        assert_eq!(from_bytes::<Value>(&compact).unwrap(), tree, "{name}");
-        let actual = china::transcode_to_compact(&source);
+        let indexed = transcode_to_indexed(&source).unwrap();
+        assert_eq!(from_bytes::<Value>(&indexed).unwrap(), tree, "{name}");
+        let actual = china::transcode_to_indexed(&source);
         if expected == "reject" {
             assert!(matches!(actual, Err(Error::China(_))), "{name}");
             assert!(china::validate_frame(&source).is_err());
@@ -56,9 +56,9 @@ fn matches_china_converter_and_distinguishes_invalid_framing_from_regional_limit
             let client = frame(b"RTON\x01\0\x01\0", expected);
             assert_eq!(actual.unwrap(), client, "{name}");
             if !matches!(name, "wire/zero-uid" | "wire/parent-empty") {
-                assert_eq!(compact, client, "{name}");
+                assert_eq!(indexed, client, "{name}");
             }
-            assert_eq!(transcode_to_compact(&client).unwrap(), client, "{name}");
+            assert_eq!(transcode_to_indexed(&client).unwrap(), client, "{name}");
         }
     }
 }
@@ -83,11 +83,11 @@ fn raw_block_data_survives_independent_descriptions_markers_and_text() {
             let yaml = yaml_serde::to_string(&tree).unwrap();
             let parsed: Value = yaml_serde::from_str(&yaml).unwrap();
             assert_eq!(parsed, tree);
-            let compact = to_compact_bytes(&tree).unwrap();
+            let indexed = to_indexed_bytes(&tree).unwrap();
             let mut normalized = bytes.clone();
-            normalized[12] = 0; // Compact has no standard marker slot.
+            normalized[12] = 0; // Indexed has no standard marker slot.
             assert_eq!(
-                to_bytes(&from_bytes::<Value>(&compact).unwrap()).unwrap(),
+                to_bytes(&from_bytes::<Value>(&indexed).unwrap()).unwrap(),
                 normalized
             );
         }
@@ -118,7 +118,7 @@ fn bytes_visitors_get_the_raw_region_even_when_the_label_looks_like_hex() {
         k: Bytes,
     }
     let src = field(b"\x87\x01\x04ABCD\x02\x01\x02");
-    for bytes in [&src, &transcode_to_compact(&src).unwrap()] {
+    for bytes in [&src, &transcode_to_indexed(&src).unwrap()] {
         assert_eq!(from_bytes::<Doc>(bytes).unwrap().k.0, [1, 2]);
     }
     let truncated = field(b"\x87\x01\x04ABCD\xff\xff\xff\xff\x0f");
@@ -126,13 +126,13 @@ fn bytes_visitors_get_the_raw_region_even_when_the_label_looks_like_hex() {
 }
 
 #[test]
-fn opaque_compact_blocks_never_invent_a_description() {
+fn opaque_indexed_blocks_never_invent_a_description() {
     let source = frame(
         b"RTON\x01\0\x01\0",
         "b8b4020000006b001c000000bbcc02000000aabbff",
     );
     let tree = from_bytes::<Value>(&source).unwrap();
-    assert_eq!(to_compact_bytes(&tree).unwrap(), source);
+    assert_eq!(to_indexed_bytes(&tree).unwrap(), source);
     assert!(to_bytes(&tree).is_err());
     let label = serde_json::to_string(&tree).unwrap();
     let parsed: Value = serde_json::from_str(&label).unwrap();
@@ -219,9 +219,9 @@ fn china_checks_both_uid_components_without_truncating_the_generic_form() {
         ]);
         let source = to_bytes(&tree).unwrap();
         assert_eq!(from_bytes::<Value>(&source).unwrap(), tree);
-        let runtime = transcode_to_compact(&source).unwrap();
+        let runtime = transcode_to_indexed(&source).unwrap();
         assert_eq!(from_bytes::<Value>(&runtime).unwrap(), tree);
-        let result = china::transcode_to_compact(&source);
+        let result = china::transcode_to_indexed(&source);
         let path = "$[\"dup\"]#2[0]".to_owned();
         if group > limit {
             assert!(
@@ -305,7 +305,7 @@ fn reports_framing_problems_at_the_actual_byte_offsets() {
     ] {
         let frame = Frame::from_bytes(&standard(body)).unwrap();
         assert_eq!(frame.china_layout_issue(), Some(&expected));
-        assert!(frame.to_compact().is_ok());
+        assert!(frame.to_indexed().is_ok());
         assert!(frame.validate_china().is_err());
         let output = frame
             .encode_edited(frame.value(), FileVersion::Standard)
@@ -313,7 +313,7 @@ fn reports_framing_problems_at_the_actual_byte_offsets() {
         china::validate_frame(&output).unwrap();
     }
     assert!(
-        china::validate_frame(&to_compact_bytes(&object(Value::Bool(false))).unwrap()).is_err()
+        china::validate_frame(&to_indexed_bytes(&object(Value::Bool(false))).unwrap()).is_err()
     );
     assert!(china::validate_value(&Value::Array(Vec::new())).is_err());
 }
@@ -347,16 +347,16 @@ fn surrogate_pairs_normalize_to_utf8_without_reinterpreting_narrow_or_rtid_bytes
 }
 
 #[test]
-fn wide_compact_preserves_interior_nul_and_a_real_final_nul() {
+fn wide_indexed_preserves_interior_nul_and_a_real_final_nul() {
     for text in ["中\0Z", "中\0", "\0中\0\0"] {
         let tree = object(Value::String(text.into()));
         assert!(matches!(
             china::diagnostic(&tree),
             Some(Issue::EmbeddedNul { .. })
         ));
-        let compact = to_compact_bytes(&tree).unwrap();
-        assert_eq!(from_bytes::<Value>(&compact).unwrap(), tree);
-        assert_eq!(transcode_to_compact(&compact).unwrap(), compact);
+        let indexed = to_indexed_bytes(&tree).unwrap();
+        assert_eq!(from_bytes::<Value>(&indexed).unwrap(), tree);
+        assert_eq!(transcode_to_indexed(&indexed).unwrap(), indexed);
     }
 }
 
@@ -375,8 +375,8 @@ fn editing_a_sibling_does_not_merge_tables_or_shift_hints_after_a_splice() {
         expected
     );
     assert_eq!(
-        frame.encode_edited(&tree, FileVersion::Compact).unwrap(),
-        transcode_to_compact(&expected).unwrap()
+        frame.encode_edited(&tree, FileVersion::Indexed).unwrap(),
+        transcode_to_indexed(&expected).unwrap()
     );
     let Value::Object(entries) = &mut tree else {
         panic!()

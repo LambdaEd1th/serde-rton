@@ -1,4 +1,4 @@
-//! Opt-in checks for the PvZ2 China standard-to-Compact converter.
+//! Opt-in checks for conversion from Standard to Indexed RTON in PvZ2 China.
 //!
 //! Ordinary reads remain permissive. Width and framing problems prevent
 //! export through this module. Text ambiguities are advisory only.
@@ -34,9 +34,9 @@ pub enum Issue {
     AmbiguousRtid { path: String },
     #[error("The China JSON reader may treat runtime RTID(:...) syntax as null")]
     RuntimeRtid,
-    #[error("Compact display may stop at an embedded NUL at {path}")]
+    #[error("Indexed display may stop at an embedded NUL at {path}")]
     EmbeddedNul { path: String },
-    #[error("Compact does not store the standard binary marker at {path}")]
+    #[error("Indexed does not store the standard binary marker at {path}")]
     BinaryMarker { path: String },
 }
 
@@ -90,10 +90,10 @@ pub fn validate_frame(bytes: &[u8]) -> Result<()> {
 
 /// Convert a checked standard frame. Only this opt-in path applies the
 /// client's zero-UID and empty-parent normalizations.
-pub fn transcode_to_compact(bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn transcode_to_indexed(bytes: &[u8]) -> Result<Vec<u8>> {
     let frame = Frame::from_bytes(bytes)?;
     frame.validate_china()?;
-    frame.encode_compact(true)
+    frame.encode_indexed(true)
 }
 
 impl Frame {

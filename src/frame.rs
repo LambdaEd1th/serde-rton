@@ -3,14 +3,16 @@
 use crate::{
     Error, Result, RtonTag, Value,
     china::Issue,
-    tags::{COMPACT_FILE_VERSION, FILE_HEADER, STANDARD_FILE_VERSION},
+    tags::{FILE_HEADER, INDEXED_FILE_VERSION, STANDARD_FILE_VERSION},
 };
 
 /// Binary encoding declared by the eight-byte RTON header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileVersion {
+    /// Standard RTON (version 1) has an implicit root object.
     Standard,
-    Compact,
+    /// Indexed RTON (version `0x0001_0001`) stores offsets for runtime access.
+    Indexed,
 }
 
 impl FileVersion {
@@ -24,22 +26,22 @@ impl FileVersion {
             .ok_or(Error::InvalidHeader)?;
         match version {
             STANDARD_FILE_VERSION => Ok(Self::Standard),
-            COMPACT_FILE_VERSION => Ok(Self::Compact),
+            INDEXED_FILE_VERSION => Ok(Self::Indexed),
             _ => Err(Error::Message(format!("Unsupported version: {version}"))),
         }
     }
 
     /// Offset of the first key or object end. A standard root is implicit.
-    /// A Compact root begins with `0xb8`.
+    /// An Indexed root begins with `0xb8`.
     pub fn root_offset(self, first: u8) -> Result<usize> {
         match (self, RtonTag::try_from(first).ok()) {
-            (Self::Standard, Some(RtonTag::ObjectBegin | RtonTag::CompactObjectBegin)) => Err(
+            (Self::Standard, Some(RtonTag::ObjectBegin | RtonTag::IndexedObjectBegin)) => Err(
                 Error::Message("Standard RTON requires an implicit root at byte 8".into()),
             ),
             (Self::Standard, _) => Ok(8),
-            (Self::Compact, Some(RtonTag::CompactObjectBegin)) => Ok(9),
-            (Self::Compact, _) => Err(Error::Message(
-                "Compact RTON requires a compact object root at byte 8".into(),
+            (Self::Indexed, Some(RtonTag::IndexedObjectBegin)) => Ok(9),
+            (Self::Indexed, _) => Err(Error::Message(
+                "Indexed RTON requires an indexed object root at byte 8".into(),
             )),
         }
     }
@@ -61,16 +63,16 @@ impl FileVersion {
                     | StringUtf8Definition
                     | StringUtf8Reference
             ),
-            Self::Compact => matches!(
+            Self::Indexed => matches!(
                 tag,
-                CompactLatin1StringDefinition
-                    | CompactLatin1StringReference
-                    | CompactUtf32StringDefinition
-                    | CompactUtf32StringReference
-                    | CompactLatin1StringDefinitionWithValueOffset
-                    | CompactLatin1StringReferenceWithValueOffset
-                    | CompactUtf32StringDefinitionWithValueOffset
-                    | CompactUtf32StringReferenceWithValueOffset
+                IndexedLatin1StringDefinition
+                    | IndexedLatin1StringReference
+                    | IndexedUtf32StringDefinition
+                    | IndexedUtf32StringReference
+                    | IndexedLatin1StringDefinitionWithValueOffset
+                    | IndexedLatin1StringReferenceWithValueOffset
+                    | IndexedUtf32StringDefinitionWithValueOffset
+                    | IndexedUtf32StringReferenceWithValueOffset
             ),
         }
     }
@@ -114,15 +116,15 @@ impl Frame {
         self.value
     }
 
-    /// Transcode the original tree, including spare array slots.
-    pub fn to_compact(&self) -> Result<Vec<u8>> {
-        self.encode_compact(false)
+    /// Convert the original frame to Indexed RTON, including spare array slots.
+    pub fn to_indexed(&self) -> Result<Vec<u8>> {
+        self.encode_indexed(false)
     }
 
-    pub(crate) fn encode_compact(&self, china: bool) -> Result<Vec<u8>> {
+    pub(crate) fn encode_indexed(&self, china: bool) -> Result<Vec<u8>> {
         // Bound the number of unused offsets declared by a small frame.
         let spare = self.source_len.max(64 * 1024 * 1024) / 4;
-        crate::ser::compact::encode(
+        crate::ser::indexed::encode(
             &self.value,
             &self.layout.capacities,
             &self.layout.styles,
@@ -145,7 +147,7 @@ impl Frame {
         }
         match target {
             FileVersion::Standard => crate::ser::encode_edited(edited, styles),
-            FileVersion::Compact => crate::ser::compact::encode(edited, &[], &styles, 0, false),
+            FileVersion::Indexed => crate::ser::indexed::encode(edited, &[], &styles, 0, false),
         }
     }
 }
@@ -184,16 +186,16 @@ impl Layout {
             StringAsterisk => Style::Asterisk,
             StringUtf8Definition
             | StringUtf8Reference
-            | CompactUtf32StringDefinition
-            | CompactUtf32StringReference
-            | CompactUtf32StringDefinitionWithValueOffset
-            | CompactUtf32StringReferenceWithValueOffset => Style::Wide,
+            | IndexedUtf32StringDefinition
+            | IndexedUtf32StringReference
+            | IndexedUtf32StringDefinitionWithValueOffset
+            | IndexedUtf32StringReferenceWithValueOffset => Style::Wide,
             StringLatin1Definition
             | StringLatin1Reference
-            | CompactLatin1StringDefinition
-            | CompactLatin1StringReference
-            | CompactLatin1StringDefinitionWithValueOffset
-            | CompactLatin1StringReferenceWithValueOffset => Style::Auto,
+            | IndexedLatin1StringDefinition
+            | IndexedLatin1StringReference
+            | IndexedLatin1StringDefinitionWithValueOffset
+            | IndexedLatin1StringReferenceWithValueOffset => Style::Auto,
             _ => return,
         };
         self.string(style);
