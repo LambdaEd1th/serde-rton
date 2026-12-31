@@ -139,8 +139,8 @@ impl<W: Write> Serializer<W> {
         }
     }
 
-    fn write_interned_string(&mut self, v: &str, wide: bool) -> Result<()> {
-        if !wide && fits_latin1_string(v) {
+    fn write_interned_string(&mut self, v: &str, force_wide: bool) -> Result<()> {
+        if !force_wide && fits_latin1_string(v) {
             if let Some(&idx) = self.standard_latin1_indices_by_string.get(v) {
                 self.writer.write_u8(RtonTag::StringLatin1Reference as u8)?;
                 self.writer.write_varint(idx as u64)?;
@@ -166,8 +166,8 @@ impl<W: Write> Serializer<W> {
     }
 
     /// Write a string directly (tags 0x81/0x82) without interning.
-    fn write_direct_string(&mut self, v: &str, wide: bool) -> Result<()> {
-        if !wide && fits_latin1_string(v) {
+    fn write_direct_string(&mut self, v: &str, force_wide: bool) -> Result<()> {
+        if !force_wide && fits_latin1_string(v) {
             self.writer.write_u8(RtonTag::StringLatin1Direct as u8)?;
             write_latin1_string_payload(&mut self.writer, v)?;
         } else {
@@ -426,9 +426,9 @@ impl<W: Write> ser::Serializer for &mut Serializer<W> {
         } else if self.pending_direct_str
             || matches!(style, StringStyle::Direct | StringStyle::DirectWide)
         {
-            self.write_direct_string(v, style.wide())
+            self.write_direct_string(v, style.forces_wide())
         } else {
-            self.write_interned_string(v, style.wide())
+            self.write_interned_string(v, style.forces_wide())
         }
     }
 

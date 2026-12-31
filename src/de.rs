@@ -90,8 +90,8 @@ fn read_payload<R: Read>(reader: &mut R, count: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_latin1_chars_by_count<R: Read>(reader: &mut R, count: u64) -> Result<String> {
-    let bytes = read_payload(reader, count)?;
+fn read_latin1_string<R: Read>(reader: &mut R, byte_len: u64) -> Result<String> {
+    let bytes = read_payload(reader, byte_len)?;
     if bytes.is_ascii() {
         return Ok(String::from_utf8(bytes)?);
     }
@@ -99,14 +99,14 @@ fn read_latin1_chars_by_count<R: Read>(reader: &mut R, count: u64) -> Result<Str
 }
 
 fn read_latin1_string_payload<R: Read>(reader: &mut R) -> Result<String> {
-    let char_count: u64 = reader.read_varint()?;
-    read_latin1_chars_by_count(reader, char_count)
+    let byte_len: u64 = reader.read_varint()?;
+    read_latin1_string(reader, byte_len)
 }
 
-fn read_utf8_string_payload<R: Read>(reader: &mut R) -> Result<String> {
-    let char_count: u64 = reader.read_varint()?;
-    let _byte_len: u64 = reader.read_varint()?;
-    wide::decode(reader, char_count, false).map(|(text, _)| text)
+fn read_rtid_utf8_string<R: Read>(reader: &mut R) -> Result<String> {
+    let wire_unit_count: u64 = reader.read_varint()?;
+    let _declared_byte_len: u64 = reader.read_varint()?;
+    wide::decode(reader, wire_unit_count, false).map(|(text, _)| text)
 }
 
 fn validate_footer<R: Read>(reader: &mut R) -> Result<()> {
@@ -160,7 +160,7 @@ pub(crate) fn read_frame<R: Read + Seek, T: DeserializeOwned>(
 }
 
 impl<'de, R: Read + Seek> Deserializer<'de, R> {
-    fn record_issue(&mut self, issue: impl FnOnce(u64) -> Issue) -> Result<()> {
+    fn record_first_layout_issue(&mut self, issue: impl FnOnce(u64) -> Issue) -> Result<()> {
         if self.version == FileVersion::Standard
             && let Some(layout) = &mut self.layout
             && layout.issue.is_none()
@@ -172,14 +172,14 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
     }
 
     fn read_wide(&mut self) -> Result<String> {
-        let count: u64 = self.reader.read_varint()?;
-        let declared: u64 = self.reader.read_varint()?;
-        let (text, actual) = read_wide_string(&mut self.reader, count)?;
-        if declared != actual {
-            self.record_issue(|end| Issue::WideByteLengthMismatch {
-                offset: end + 1 - actual,
-                declared,
-                actual,
+        let wire_unit_count: u64 = self.reader.read_varint()?;
+        let declared_byte_len: u64 = self.reader.read_varint()?;
+        let (text, bytes_consumed) = read_wide_string(&mut self.reader, wire_unit_count)?;
+        if declared_byte_len != bytes_consumed {
+            self.record_first_layout_issue(|end| Issue::WideByteLengthMismatch {
+                offset: end + 1 - bytes_consumed,
+                declared: declared_byte_len,
+                actual: bytes_consumed,
             })?;
         }
         Ok(text)
@@ -213,9 +213,9 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         &mut self,
         has_value_end_offset: bool,
     ) -> Result<String> {
-        let len = self.reader.read_u32::<LittleEndian>()?;
+        let byte_len = self.reader.read_u32::<LittleEndian>()?;
         let data_offset = self.frame_position()?;
-        let mut s = read_latin1_chars_by_count(&mut self.reader, u64::from(len))?;
+        let mut s = read_latin1_string(&mut self.reader, u64::from(byte_len))?;
         if s.ends_with('\0') {
             s.pop();
         }
@@ -298,11 +298,11 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         Ok(s)
     }
 
-    fn read_blob(&mut self, indexed: bool) -> Result<BinaryField> {
+    fn read_binary_field(&mut self, indexed: bool) -> Result<BinaryField> {
         use crate::binary::BinaryMetadata;
-        let code = self.reader.read_u8()?;
-        let (metadata, len) = if indexed {
-            let metadata = match RtonTag::try_from(code) {
+        let marker_or_description_tag = self.reader.read_u8()?;
+        let (metadata, byte_len) = if indexed {
+            let metadata = match RtonTag::try_from(marker_or_description_tag) {
                 Ok(RtonTag::IndexedLatin1StringDefinition) => BinaryMetadata::Described {
                     standard_marker: 0,
                     description: self.read_indexed_latin1_string_definition(false)?,
@@ -311,14 +311,16 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                     standard_marker: 0,
                     description: self.read_indexed_latin1_string_reference(false)?,
                 },
-                _ => BinaryMetadata::OpaqueIndexed { tag: code },
+                _ => BinaryMetadata::OpaqueIndexed {
+                    tag: marker_or_description_tag,
+                },
             };
             (metadata, u64::from(self.reader.read_u32::<LittleEndian>()?))
         } else {
             let description = read_latin1_string_payload(&mut self.reader)?;
             (
                 BinaryMetadata::Described {
-                    standard_marker: code,
+                    standard_marker: marker_or_description_tag,
                     description,
                 },
                 self.reader.read_varint::<u64>()?,
@@ -326,7 +328,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         };
         Ok(BinaryField {
             metadata,
-            data: BinaryBlob(read_payload(&mut self.reader, len)?),
+            data: BinaryBlob(read_payload(&mut self.reader, byte_len)?),
         })
     }
 }
@@ -339,7 +341,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         if self.is_root {
             self.is_root = false;
             let version = self.version;
-            if version.root_offset(self.peek_tag()?)? == 9 {
+            if version.root_members_offset(self.peek_tag()?)? == 9 {
                 self.take_tag()?;
             }
             return visitor.visit_map(RtonMapAccess::new(self));
@@ -380,7 +382,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                     visitor.visit_i32(value)
                 } else {
                     if let Some(layout) = &mut self.layout {
-                        layout.record_promoted_raw();
+                        layout.record_promoted_raw_varint();
                     }
                     visitor.visit_u32(value)
                 }
@@ -392,7 +394,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
                     visitor.visit_i64(value)
                 } else {
                     if let Some(layout) = &mut self.layout {
-                        layout.record_promoted_raw();
+                        layout.record_promoted_raw_varint();
                     }
                     visitor.visit_u64(value)
                 }
@@ -439,8 +441,8 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             }
 
             RtonTag::BinaryBlob | RtonTag::IndexedBinaryBlob => {
-                let field = self.read_blob(tag == RtonTag::IndexedBinaryBlob)?;
-                if typed && !field.is_canonical() {
+                let field = self.read_binary_field(tag == RtonTag::IndexedBinaryBlob)?;
+                if typed && !field.has_default_metadata() {
                     payload::visit_field(field, visitor)
                 } else {
                     visitor.visit_byte_buf(field.data.0)

@@ -14,9 +14,13 @@ pub(super) fn read_wide_string(reader: &mut impl Read, units: u64) -> Result<(St
     decode(reader, units, true)
 }
 
-pub(super) fn decode(reader: &mut impl Read, mut units: u64, pairs: bool) -> Result<(String, u64)> {
+pub(super) fn decode(
+    reader: &mut impl Read,
+    mut units: u64,
+    combine_surrogate_pairs: bool,
+) -> Result<(String, u64)> {
     let mut text = String::with_capacity(units.min(4096) as usize);
-    let mut consumed = 0;
+    let mut bytes_consumed = 0;
     let mut buf = [0; 4];
     while units > 0 {
         units -= 1;
@@ -24,7 +28,7 @@ pub(super) fn decode(reader: &mut impl Read, mut units: u64, pairs: bool) -> Res
         let width = match buf[0] {
             0x00..=0x7f => {
                 text.push(char::from(buf[0]));
-                consumed += 1;
+                bytes_consumed += 1;
                 continue;
             }
             0xc0..=0xdf => 2,
@@ -33,14 +37,17 @@ pub(super) fn decode(reader: &mut impl Read, mut units: u64, pairs: bool) -> Res
             first => return Err(Error::InvalidUtf8StartByte(first)),
         };
         reader.read_exact(&mut buf[1..width])?;
-        consumed += width as u64;
-        if pairs && units != 0 && matches!(buf, [0xed, 0xa0..=0xaf, 0x80..=0xbf, _]) {
+        bytes_consumed += width as u64;
+        if combine_surrogate_pairs
+            && units != 0
+            && matches!(buf, [0xed, 0xa0..=0xaf, 0x80..=0xbf, _])
+        {
             let mut next = [0; 3];
             reader.read_exact(&mut next)?;
-            if let Some(ch) = pair(&buf[..3], &next) {
+            if let Some(ch) = decode_surrogate_pair(&buf[..3], &next) {
                 text.push(ch);
                 units -= 1;
-                consumed += 3;
+                bytes_consumed += 3;
                 continue;
             }
         }
@@ -50,10 +57,10 @@ pub(super) fn decode(reader: &mut impl Read, mut units: u64, pairs: bool) -> Res
             Err(_) => text.push_str(&String::from_utf8(buf[..width].to_vec())?),
         }
     }
-    Ok((text, consumed))
+    Ok((text, bytes_consumed))
 }
 
-fn pair(high: &[u8], low: &[u8]) -> Option<char> {
+fn decode_surrogate_pair(high: &[u8], low: &[u8]) -> Option<char> {
     let [0xed, hi @ 0xa0..=0xaf, lo @ 0x80..=0xbf] = *high else {
         return None;
     };
@@ -75,7 +82,7 @@ pub fn preview_wide_string(mut bytes: &[u8]) -> String {
     while let Some((i, ch)) = bytes
         .windows(6)
         .enumerate()
-        .find_map(|(i, w)| pair(&w[..3], &w[3..]).map(|ch| (i, ch)))
+        .find_map(|(i, w)| decode_surrogate_pair(&w[..3], &w[3..]).map(|ch| (i, ch)))
     {
         out.push_str(&String::from_utf8_lossy(&bytes[..i]));
         out.push(ch);

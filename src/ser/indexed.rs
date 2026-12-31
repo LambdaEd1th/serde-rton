@@ -51,16 +51,16 @@ pub(crate) fn encode(
     value: &Value,
     layout: &FrameLayout,
     remaining_spare_slot_budget: usize,
-    normalize_rtid: bool,
+    apply_client_rtid_rules: bool,
 ) -> Result<Vec<u8>> {
     let mut writer = IndexedRtonWriter {
         bytes: Vec::new(),
-        offsets: Default::default(),
+        string_data_offsets: Default::default(),
         styles: layout.styles.iter(),
-        normalize_rtid,
-        capacities: layout.capacities.iter(),
-        promoted_raw: &layout.promoted_raw,
-        unsigned_index: 0,
+        apply_client_rtid_rules,
+        array_capacities: layout.array_capacities.iter(),
+        remaining_promoted_ordinals: &layout.promoted_raw_varint_ordinals,
+        next_u32_u64_ordinal: 0,
         remaining_spare_slot_budget,
     };
     writer.write_header()?;
@@ -71,13 +71,13 @@ pub(crate) fn encode(
 
 struct IndexedRtonWriter<'a> {
     bytes: Vec<u8>,
-    offsets: [HashMap<Cow<'a, str>, u32>; 2],
+    string_data_offsets: [HashMap<Cow<'a, str>, u32>; 2],
     styles: std::slice::Iter<'a, StringStyle>,
-    normalize_rtid: bool,
+    apply_client_rtid_rules: bool,
     // Captured in pre-order and used only while transcoding the exact tree.
-    capacities: std::slice::Iter<'a, usize>,
-    promoted_raw: &'a [usize],
-    unsigned_index: usize,
+    array_capacities: std::slice::Iter<'a, usize>,
+    remaining_promoted_ordinals: &'a [usize],
+    next_u32_u64_ordinal: usize,
     remaining_spare_slot_budget: usize,
 }
 
@@ -102,70 +102,78 @@ impl<'a> IndexedRtonWriter<'a> {
         self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn write_u8_tag(&mut self, tag: RtonTag) -> Result<()> {
+    fn write_tag(&mut self, tag: RtonTag) -> Result<()> {
         self.bytes.write_u8(tag as u8)?;
         Ok(())
     }
 
-    // Only unedited frames carry source tag hints. A promoted integer has
-    // the same payload bytes and the signed tag used by the client.
-    fn write_unsigned_tag(&mut self, unsigned: RtonTag, signed: RtonTag) -> Result<()> {
-        let Some((&position, rest)) = self.promoted_raw.split_first() else {
-            return self.write_u8_tag(unsigned);
+    // The source ordinals count only u32 and u64 values in the decoded tree.
+    // A high-bit raw VarInt keeps its bits but uses the client's signed tag.
+    fn write_integer_tag_with_source_hint(
+        &mut self,
+        unsigned_tag: RtonTag,
+        signed_tag: RtonTag,
+    ) -> Result<()> {
+        let Some((&promoted_ordinal, rest)) = self.remaining_promoted_ordinals.split_first() else {
+            return self.write_tag(unsigned_tag);
         };
-        let promoted = self.unsigned_index == position;
-        self.unsigned_index += 1;
+        let promoted = self.next_u32_u64_ordinal == promoted_ordinal;
+        self.next_u32_u64_ordinal += 1;
         if promoted {
-            self.promoted_raw = rest;
-            self.write_u8_tag(signed)
+            self.remaining_promoted_ordinals = rest;
+            self.write_tag(signed_tag)
         } else {
-            self.write_u8_tag(unsigned)
+            self.write_tag(unsigned_tag)
         }
     }
 
-    fn reserve_value_end_offset(&mut self) -> Result<usize> {
-        let offset = self.bytes.len();
+    fn reserve_value_end_patch(&mut self) -> Result<usize> {
+        let patch_pos = self.bytes.len();
         self.bytes.write_u32::<LittleEndian>(0)?;
-        Ok(offset)
+        Ok(patch_pos)
     }
 
-    fn write_string(&mut self, text: &'a str, has_value_end_offset: bool) -> Result<Option<usize>> {
-        let wide =
-            self.styles.next().copied().unwrap_or_default().wide() || !fits_latin1_string(text);
-        self.write_indexed_string(Cow::Borrowed(text), has_value_end_offset, wide)
+    fn write_string(&mut self, text: &'a str, is_object_key: bool) -> Result<Option<usize>> {
+        let style = self.styles.next().copied().unwrap_or_default();
+        let use_utf32 = style.forces_wide() || !fits_latin1_string(text);
+        self.write_indexed_string(Cow::Borrowed(text), is_object_key, use_utf32)
     }
 
     fn write_indexed_string(
         &mut self,
         value: Cow<'a, str>,
-        has_value_end_offset: bool,
-        wide: bool,
+        is_object_key: bool,
+        use_utf32: bool,
     ) -> Result<Option<usize>> {
         use RtonTag::*;
-        let index = usize::from(wide);
-        let offset = self.offsets[index].get(value.as_ref()).copied();
-        let latin = !wide;
-        self.write_u8_tag(match (latin, has_value_end_offset, offset.is_some()) {
-            (true, false, false) => IndexedLatin1StringDefinition,
-            (true, false, true) => IndexedLatin1StringReference,
-            (true, true, false) => IndexedLatin1StringDefinitionWithValueEndOffset,
-            (true, true, true) => IndexedLatin1StringReferenceWithValueEndOffset,
-            (false, false, false) => IndexedUtf32StringDefinition,
-            (false, false, true) => IndexedUtf32StringReference,
-            (false, true, false) => IndexedUtf32StringDefinitionWithValueEndOffset,
-            (false, true, true) => IndexedUtf32StringReferenceWithValueEndOffset,
-        })?;
-        if let Some(offset) = offset {
-            self.bytes.write_u32::<LittleEndian>(offset)?;
+        let table_index = usize::from(use_utf32);
+        let existing_data_offset = self.string_data_offsets[table_index]
+            .get(value.as_ref())
+            .copied();
+        let latin1 = !use_utf32;
+        self.write_tag(
+            match (latin1, is_object_key, existing_data_offset.is_some()) {
+                (true, false, false) => IndexedLatin1StringDefinition,
+                (true, false, true) => IndexedLatin1StringReference,
+                (true, true, false) => IndexedLatin1StringDefinitionWithValueEndOffset,
+                (true, true, true) => IndexedLatin1StringReferenceWithValueEndOffset,
+                (false, false, false) => IndexedUtf32StringDefinition,
+                (false, false, true) => IndexedUtf32StringReference,
+                (false, true, false) => IndexedUtf32StringDefinitionWithValueEndOffset,
+                (false, true, true) => IndexedUtf32StringReferenceWithValueEndOffset,
+            },
+        )?;
+        if let Some(data_offset) = existing_data_offset {
+            self.bytes.write_u32::<LittleEndian>(data_offset)?;
         } else {
             let byte_len = u32::try_from(value.chars().count())
                 .ok()
                 .and_then(|n| n.checked_add(1))
-                .and_then(|n| n.checked_mul(if latin { 1 } else { 4 }))
+                .and_then(|n| n.checked_mul(if latin1 { 1 } else { 4 }))
                 .ok_or_else(|| Error::Message("Indexed string length exceeds u32".into()))?;
             self.bytes.write_u32::<LittleEndian>(byte_len)?;
-            let offset = self.position_u32()?;
-            if latin {
+            let data_offset = self.position_u32()?;
+            if latin1 {
                 write_latin1(&mut self.bytes, &value)?;
                 self.bytes.push(0);
             } else {
@@ -173,15 +181,15 @@ impl<'a> IndexedRtonWriter<'a> {
                     self.bytes.write_u32::<LittleEndian>(ch as u32)?;
                 }
             }
-            self.offsets[index].insert(value, offset);
+            self.string_data_offsets[table_index].insert(value, data_offset);
         }
-        has_value_end_offset
-            .then(|| self.reserve_value_end_offset())
+        is_object_key
+            .then(|| self.reserve_value_end_patch())
             .transpose()
     }
 
     fn write_rtid_payload(&mut self, value: &Rtid) -> Result<()> {
-        if self.normalize_rtid && value.is_local_zero_uid() {
+        if self.apply_client_rtid_rules && value.is_zero_uid_without_table_name() {
             self.bytes.write_u8(RtidPayloadTag::Null as u8)?;
             return Ok(());
         }
@@ -202,7 +210,7 @@ impl<'a> IndexedRtonWriter<'a> {
                 self.bytes.write_u32::<LittleEndian>(*stamp)?;
             }
             Rtid::Alias { alias, table } => {
-                let table = if self.normalize_rtid && table.is_empty() {
+                let table = if self.apply_client_rtid_rules && table.is_empty() {
                     "."
                 } else {
                     table
@@ -223,25 +231,29 @@ impl<'a> IndexedRtonWriter<'a> {
     }
 
     fn write_array(&mut self, values: &'a [Value]) -> Result<()> {
-        self.write_u8_tag(RtonTag::IndexedArrayBegin)?;
-        self.write_u8_tag(RtonTag::ArrayCapacity)?;
-        let capacity = self.capacities.next().copied().unwrap_or(values.len());
+        self.write_tag(RtonTag::IndexedArrayBegin)?;
+        self.write_tag(RtonTag::ArrayCapacity)?;
+        let capacity = self
+            .array_capacities
+            .next()
+            .copied()
+            .unwrap_or(values.len());
         let unused = capacity
             .checked_sub(values.len())
             .ok_or(Error::ArrayCapacityExceeded)?;
         let capacity = u32::try_from(capacity).map_err(|_| Error::ArrayCapacityOutOfRange)?;
         self.bytes.write_u32::<LittleEndian>(capacity)?;
         let table_offset = self.position_u32()?;
-        let end = array_table_end(table_offset, capacity)? as usize;
+        let table_end = array_table_end(table_offset, capacity)? as usize;
         let table_offset = table_offset as usize;
         self.remaining_spare_slot_budget = self
             .remaining_spare_slot_budget
             .checked_sub(unused)
             .ok_or(Error::ArraySpareSlotBudgetExceeded)?;
         self.bytes
-            .try_reserve(end - table_offset)
+            .try_reserve(table_end - table_offset)
             .map_err(Error::ArrayAllocationFailed)?;
-        self.bytes.resize(end, 0);
+        self.bytes.resize(table_end, 0);
 
         for (idx, value) in values.iter().enumerate() {
             let element_offset = self.position_u32()?;
@@ -249,14 +261,14 @@ impl<'a> IndexedRtonWriter<'a> {
             self.write_value(value)?;
         }
 
-        self.write_u8_tag(RtonTag::ArrayEnd)?;
+        self.write_tag(RtonTag::ArrayEnd)?;
         let end_offset = self.position_u32()?;
         self.patch_u32(table_offset + values.len() * 4, end_offset);
         Ok(())
     }
 
     fn write_object(&mut self, entries: &'a [(String, Value)]) -> Result<()> {
-        self.write_u8_tag(RtonTag::IndexedObjectBegin)?;
+        self.write_tag(RtonTag::IndexedObjectBegin)?;
         for (key, value) in entries {
             let value_end_patch_pos = self.write_string(key, true)?;
             self.write_value(value)?;
@@ -264,70 +276,70 @@ impl<'a> IndexedRtonWriter<'a> {
                 self.patch_u32(value_end_patch_pos, self.position_u32()?);
             }
         }
-        self.write_u8_tag(RtonTag::ObjectEnd)?;
+        self.write_tag(RtonTag::ObjectEnd)?;
         Ok(())
     }
 
     fn write_value(&mut self, value: &'a Value) -> Result<()> {
         match value {
             Value::Null => {
-                self.write_u8_tag(RtonTag::IndexedRtid)?;
+                self.write_tag(RtonTag::IndexedRtid)?;
                 self.bytes.write_u8(0)?;
             }
             Value::Bool(value) => {
-                self.write_u8_tag(RtonTag::IndexedBoolean)?;
+                self.write_tag(RtonTag::IndexedBoolean)?;
                 self.bytes.write_u8(u8::from(*value))?;
             }
             Value::Int8(value) => {
-                self.write_u8_tag(RtonTag::I8)?;
+                self.write_tag(RtonTag::I8)?;
                 self.bytes.write_i8(*value)?;
             }
             Value::UInt8(value) => {
-                self.write_u8_tag(RtonTag::U8)?;
+                self.write_tag(RtonTag::U8)?;
                 self.bytes.write_u8(*value)?;
             }
             Value::Int16(value) => {
-                self.write_u8_tag(RtonTag::I16)?;
+                self.write_tag(RtonTag::I16)?;
                 self.bytes.write_i16::<LittleEndian>(*value)?;
             }
             Value::UInt16(value) => {
-                self.write_u8_tag(RtonTag::U16)?;
+                self.write_tag(RtonTag::U16)?;
                 self.bytes.write_u16::<LittleEndian>(*value)?;
             }
             Value::Int32(value) | Value::VarIntI32(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::I32)?;
+                self.write_tag(RtonTag::I32)?;
                 self.bytes.write_i32::<LittleEndian>(*value)?;
             }
             Value::UInt32(value) | Value::VarIntU32(crate::varint::VarInt(value)) => {
-                self.write_unsigned_tag(RtonTag::U32, RtonTag::I32)?;
+                self.write_integer_tag_with_source_hint(RtonTag::U32, RtonTag::I32)?;
                 self.bytes.write_u32::<LittleEndian>(*value)?;
             }
             Value::Int64(value) | Value::VarIntI64(crate::varint::VarInt(value)) => {
-                self.write_u8_tag(RtonTag::I64)?;
+                self.write_tag(RtonTag::I64)?;
                 self.bytes.write_i64::<LittleEndian>(*value)?;
             }
             Value::UInt64(value) | Value::VarIntU64(crate::varint::VarInt(value)) => {
-                self.write_unsigned_tag(RtonTag::U64, RtonTag::I64)?;
+                self.write_integer_tag_with_source_hint(RtonTag::U64, RtonTag::I64)?;
                 self.bytes.write_u64::<LittleEndian>(*value)?;
             }
             Value::Float(value) => {
-                self.write_u8_tag(RtonTag::F32)?;
+                self.write_tag(RtonTag::F32)?;
                 self.bytes.write_f32::<LittleEndian>(*value)?;
             }
             Value::Double(value) => {
-                self.write_u8_tag(RtonTag::F64)?;
+                self.write_tag(RtonTag::F64)?;
                 self.bytes.write_f64::<LittleEndian>(*value)?;
             }
             Value::String(value) => {
                 self.write_string(value, false)?;
             }
             Value::Binary(blob) => {
-                self.write_u8_tag(RtonTag::IndexedBinaryBlob)?;
+                self.write_tag(RtonTag::IndexedBinaryBlob)?;
                 self.write_indexed_string(Cow::Owned(crate::binary::hex(&blob.0)), false, false)?;
                 self.write_block_data(&blob.0)?;
             }
             Value::BinaryField(field) => {
-                self.write_u8_tag(RtonTag::IndexedBinaryBlob)?;
+                self.write_tag(RtonTag::IndexedBinaryBlob)?;
                 match &field.metadata {
                     BinaryMetadata::Described { description, .. } => {
                         self.write_indexed_string(Cow::Borrowed(description), false, false)?;
@@ -337,7 +349,7 @@ impl<'a> IndexedRtonWriter<'a> {
                 self.write_block_data(&field.data.0)?;
             }
             Value::Rtid(value) => {
-                self.write_u8_tag(RtonTag::IndexedRtid)?;
+                self.write_tag(RtonTag::IndexedRtid)?;
                 self.write_rtid_payload(value)?;
             }
             Value::Array(values) => self.write_array(values)?,

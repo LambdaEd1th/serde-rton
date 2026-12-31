@@ -120,7 +120,8 @@ impl BinaryField {
         }
     }
 
-    pub(crate) fn is_canonical(&self) -> bool {
+    /// Whether a bare [`BinaryBlob`] reproduces the marker and description.
+    pub(crate) fn has_default_metadata(&self) -> bool {
         let BinaryMetadata::Described {
             standard_marker: 0,
             description: text,

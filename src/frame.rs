@@ -27,7 +27,8 @@ pub enum FileVersion {
 }
 
 impl FileVersion {
-    /// Inspect only the magic and version word. Use [`Self::root_offset`] for the next byte.
+    /// Inspect the magic and version word. Use [`Self::root_members_offset`]
+    /// to locate the first key or the root terminator.
     pub fn from_header(bytes: &[u8]) -> Result<Self> {
         let version = bytes
             .strip_prefix(FILE_HEADER)
@@ -44,8 +45,8 @@ impl FileVersion {
 
     /// Offset of the first key or object end. A standard root is implicit.
     /// An Indexed root begins with `0xb8`.
-    pub fn root_offset(self, first: u8) -> Result<usize> {
-        match (self, RtonTag::try_from(first).ok()) {
+    pub fn root_members_offset(self, first_tag: u8) -> Result<usize> {
+        match (self, RtonTag::try_from(first_tag).ok()) {
             (Self::Standard, Some(RtonTag::ObjectBegin | RtonTag::IndexedObjectBegin)) => Err(
                 Error::Message("Standard RTON requires an implicit root at byte 8".into()),
             ),
@@ -58,7 +59,7 @@ impl FileVersion {
     }
 
     /// Whether this byte starts a string key in an object of this encoding.
-    /// Literal values, including the asterisk shorthand, cannot stand in for keys.
+    /// Standard accepts the literal `*` shorthand without adding a string table entry.
     pub fn is_key_tag(self, byte: u8) -> bool {
         use RtonTag::*;
         let Ok(tag) = RtonTag::try_from(byte) else {
@@ -67,7 +68,8 @@ impl FileVersion {
         match self {
             Self::Standard => matches!(
                 tag,
-                StringLatin1Direct
+                StringAsterisk
+                    | StringLatin1Direct
                     | StringWideDirect
                     | StringLatin1Definition
                     | StringLatin1Reference
@@ -134,10 +136,10 @@ impl Frame {
         self.encode_indexed(false)
     }
 
-    pub(crate) fn encode_indexed(&self, normalize_rtid: bool) -> Result<Vec<u8>> {
+    pub(crate) fn encode_indexed(&self, apply_client_rtid_rules: bool) -> Result<Vec<u8>> {
         // Bound the number of unused offsets declared by a small frame.
         let spare = self.source_len.max(64 * 1024 * 1024) / 4;
-        crate::ser::indexed::encode(&self.value, &self.layout, spare, normalize_rtid)
+        crate::ser::indexed::encode(&self.value, &self.layout, spare, apply_client_rtid_rules)
     }
 
     /// Write current array lengths and canonical UTF-8. Reuse string forms
@@ -169,15 +171,15 @@ impl Frame {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct FrameLayout {
-    pub capacities: Vec<usize>,
+    pub array_capacities: Vec<usize>,
     pub issue: Option<Issue>,
     // Preorder includes object keys, excludes RTID and binary subfields.
     pub styles: Vec<StringStyle>,
     string_count: usize,
-    // The permissive tree exposes high-bit raw VarInts as unsigned. Keep
-    // only their ordinals among u32/u64 values for exact frame conversion.
-    unsigned_count: usize,
-    pub promoted_raw: Vec<usize>,
+    // The editable tree exposes high-bit raw VarInts as unsigned. For exact
+    // transcoding, record their zero-based ordinals among u32 and u64 only.
+    u32_u64_count: usize,
+    pub promoted_raw_varint_ordinals: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,22 +193,22 @@ pub(crate) enum StringStyle {
 }
 
 impl StringStyle {
-    pub fn wide(self) -> bool {
+    pub fn forces_wide(self) -> bool {
         matches!(self, Self::Wide | Self::DirectWide)
     }
 }
 
 impl FrameLayout {
-    pub fn record_promoted_raw(&mut self) {
-        self.promoted_raw.push(self.unsigned_count);
-        self.unsigned_count += 1;
+    pub fn record_promoted_raw_varint(&mut self) {
+        self.promoted_raw_varint_ordinals.push(self.u32_u64_count);
+        self.u32_u64_count += 1;
     }
 
     pub fn record(&mut self, tag: RtonTag) {
         use RtonTag::*;
         let style = match tag {
             U32 | U32Zero | U32VarInt | U64 | U64Zero | U64VarInt => {
-                self.unsigned_count += 1;
+                self.u32_u64_count += 1;
                 return;
             }
             StringLatin1Direct => StringStyle::Direct,

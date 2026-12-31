@@ -9,7 +9,7 @@ use serde::de::{
     self, DeserializeSeed, IntoDeserializer, SeqAccess, Visitor, value::SeqAccessDeserializer,
 };
 
-use super::read_utf8_string_payload;
+use super::read_rtid_utf8_string;
 use crate::{Error, Result, Rtid, RtidPayloadTag as Kind, RtonTag};
 
 struct Fields<'a, R> {
@@ -27,7 +27,7 @@ impl<'de, R: Read> SeqAccess<'de> for Fields<'_, R> {
         let value: Result<T::Value> = match (self.kind, index) {
             (kind, 0) => seed.deserialize((kind as u8).into_deserializer()),
             (Kind::Alias, 1 | 2) | (Kind::UidWithTableName, 1) => {
-                seed.deserialize(read_utf8_string_payload(self.reader)?.into_deserializer())
+                seed.deserialize(read_rtid_utf8_string(self.reader)?.into_deserializer())
             }
             (Kind::UidWithoutTableName, 1 | 2) | (Kind::UidWithTableName, 2 | 3) => {
                 seed.deserialize(self.reader.read_varint::<u64>()?.into_deserializer())

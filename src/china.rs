@@ -49,18 +49,18 @@ pub enum Issue {
 pub struct Text {
     /// The same tree produced by deserializing [`Value`] directly.
     pub value: Value,
-    /// A value token used runtime handle syntax, even if it became an alias.
-    pub has_runtime_handle: bool,
+    /// A value token used runtime handle syntax, even if it became null or an alias.
+    pub has_runtime_handle_syntax: bool,
 }
 
 impl<'de> Deserialize<'de> for Text {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         use serde::de::DeserializeSeed;
-        let runtime = std::cell::Cell::new(false);
-        let value = crate::value::Input::Text(Some(&runtime)).deserialize(d)?;
+        let saw_runtime_handle_syntax = std::cell::Cell::new(false);
+        let value = crate::value::Input::Text(Some(&saw_runtime_handle_syntax)).deserialize(d)?;
         Ok(Self {
             value,
-            has_runtime_handle: runtime.get(),
+            has_runtime_handle_syntax: saw_runtime_handle_syntax.get(),
         })
     }
 }
@@ -142,15 +142,15 @@ fn path(steps: &[Step<'_>]) -> String {
     out
 }
 
-fn scan<'a>(value: &'a Value, steps: &mut Vec<Step<'a>>, warnings: bool) -> Option<Issue> {
+fn scan<'a>(value: &'a Value, steps: &mut Vec<Step<'a>>, warnings_only: bool) -> Option<Issue> {
     match value {
         Value::Object(fields) => {
             for (i, (key, child)) in fields.iter().enumerate() {
                 steps.push(Step::Key(fields, i));
-                if warnings && key.contains('\0') {
+                if warnings_only && key.contains('\0') {
                     return Some(Issue::EmbeddedNul { path: path(steps) });
                 }
-                if let Some(issue) = scan(child, steps, warnings) {
+                if let Some(issue) = scan(child, steps, warnings_only) {
                     return Some(issue);
                 }
                 steps.pop();
@@ -159,7 +159,7 @@ fn scan<'a>(value: &'a Value, steps: &mut Vec<Step<'a>>, warnings: bool) -> Opti
         Value::Array(items) => {
             for (i, child) in items.iter().enumerate() {
                 steps.push(Step::Index(i));
-                if let Some(issue) = scan(child, steps, warnings) {
+                if let Some(issue) = scan(child, steps, warnings_only) {
                     return Some(issue);
                 }
                 steps.pop();
@@ -167,7 +167,7 @@ fn scan<'a>(value: &'a Value, steps: &mut Vec<Step<'a>>, warnings: bool) -> Opti
         }
         Value::Rtid(Rtid::Uid {
             slot, generation, ..
-        }) if !warnings => {
+        }) if !warnings_only => {
             if *slot > u64::from(u32::MAX) {
                 return Some(Issue::UidSlotOutOfRange {
                     path: path(steps),
@@ -184,21 +184,21 @@ fn scan<'a>(value: &'a Value, steps: &mut Vec<Step<'a>>, warnings: bool) -> Opti
         Value::Rtid(Rtid::Uid {
             table_name: Some(table),
             ..
-        }) if warnings && table.is_empty() => {
+        }) if warnings_only && table.is_empty() => {
             return Some(Issue::AmbiguousRtid { path: path(steps) });
         }
         Value::Rtid(Rtid::Alias { alias, table })
-            if warnings
+            if warnings_only
                 && (table.is_empty()
                     || alias.starts_with(|c: char| c.is_ascii_digit() || c == ':')) =>
         {
             return Some(Issue::AmbiguousRtid { path: path(steps) });
         }
-        Value::String(s) if warnings && s.contains('\0') => {
+        Value::String(s) if warnings_only && s.contains('\0') => {
             return Some(Issue::EmbeddedNul { path: path(steps) });
         }
         Value::BinaryField(b)
-            if warnings && b.standard_marker().is_some_and(|marker| marker != 0) =>
+            if warnings_only && b.standard_marker().is_some_and(|marker| marker != 0) =>
         {
             return Some(Issue::BinaryMarker { path: path(steps) });
         }

@@ -256,11 +256,11 @@ fn china_diagnostics_leave_nested_text_values_unchanged() {
     }"#;
     let plain: Value = serde_json::from_str(text).unwrap();
     let checked: china::Text = serde_json::from_str(text).unwrap();
-    assert!(checked.has_runtime_handle);
+    assert!(checked.has_runtime_handle_syntax);
     assert_eq!(checked.value, plain);
     let yaml = yaml_serde::to_string(&plain).unwrap();
     let checked: china::Text = yaml_serde::from_str(&yaml).unwrap();
-    assert!(checked.has_runtime_handle);
+    assert!(checked.has_runtime_handle_syntax);
     assert_eq!(checked.value, plain);
 }
 
@@ -268,7 +268,7 @@ fn china_diagnostics_leave_nested_text_values_unchanged() {
 fn syntax_advisories_preserve_ambiguous_aliases_and_flag_runtime_handles() {
     for name in ["RTID(1Hero@Book)", "RTID(Leaf@)", "RTID(12.34.0000abcd@)"] {
         let doc: china::Text = serde_json::from_value(serde_json::json!({"id":name})).unwrap();
-        assert!(!doc.has_runtime_handle);
+        assert!(!doc.has_runtime_handle_syntax);
         assert!(matches!(
             china::first_warning(&doc.value),
             Some(Issue::AmbiguousRtid { .. })
@@ -278,11 +278,11 @@ fn syntax_advisories_preserve_ambiguous_aliases_and_flag_runtime_handles() {
     }
     let raw = r#"{"k":"RTID(\u003a1.2)"}"#;
     let doc: china::Text = serde_json::from_str(raw).unwrap();
-    assert!(doc.has_runtime_handle);
+    assert!(doc.has_runtime_handle_syntax);
     assert_eq!(doc.value, object(Value::Rtid(Rtid::Null)));
     let ordinary: china::Text =
         serde_json::from_str(r#"{"RTID(:1.2)":"literal RTID(:1.2)"}"#).unwrap();
-    assert!(!ordinary.has_runtime_handle);
+    assert!(!ordinary.has_runtime_handle_syntax);
     assert!(china::diagnostic(&ordinary.value).is_none());
 }
 

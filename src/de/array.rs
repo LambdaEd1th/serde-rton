@@ -46,7 +46,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
             (capacity, None)
         };
         if let Some(layout) = &mut self.layout {
-            layout.capacities.push(capacity);
+            layout.array_capacities.push(capacity);
         }
         let mut array = Array {
             de: self,
@@ -57,7 +57,7 @@ impl<'de, R: Read + Seek> Deserializer<'de, R> {
         };
         let value = visitor.visit_seq(&mut array)?;
         // Fixed-size Serde visitors need not ask for an extra element.
-        if !array.at_end()? {
+        if !array.finish_if_at_end()? {
             return Err(Error::ArrayEndMismatch);
         }
         Ok(value)
@@ -80,7 +80,7 @@ impl<R: Read + Seek> Array<'_, '_, R> {
         Ok(())
     }
 
-    fn at_end(&mut self) -> Result<bool> {
+    fn finish_if_at_end(&mut self) -> Result<bool> {
         if self.finished {
             return Ok(true);
         }
@@ -95,12 +95,13 @@ impl<R: Read + Seek> Array<'_, '_, R> {
             });
         }
         if self.consumed != self.capacity {
-            self.de
-                .record_issue(|offset| crate::china::Issue::ArrayCountMismatch {
+            self.de.record_first_layout_issue(|offset| {
+                crate::china::Issue::ArrayCountMismatch {
                     offset,
                     declared: self.capacity,
                     actual: self.consumed,
-                })?;
+                }
+            })?;
         }
         // Both encodings terminate even a full or empty array. The final used
         // Indexed offset points just past this array's own terminator.
@@ -120,7 +121,7 @@ impl<'de, R: Read + Seek> SeqAccess<'de> for Array<'_, 'de, R> {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
-        if self.at_end()? {
+        if self.finish_if_at_end()? {
             return Ok(None);
         }
         self.validate_offset()?;

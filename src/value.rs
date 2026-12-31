@@ -85,7 +85,7 @@ pub enum Value {
     Binary(BinaryBlob),
     /// Block with a nonstandard marker, description or Indexed subtag.
     BinaryField(Box<BinaryField>),
-    /// Resource type identifier.
+    /// RtDb object reference.
     Rtid(Rtid),
     /// Ordered array.
     Array(Vec<Value>),
@@ -297,17 +297,17 @@ impl<'de> Visitor<'de> for Input<'_> {
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
-        let Self::Text(runtime) = self else {
+        let Self::Text(saw_runtime_handle_syntax) = self else {
             return Ok(Value::String(value));
         };
         if value.starts_with("RTID(")
             && let Ok(id) = Rtid::from_str(&value)
         {
-            if let Some(runtime) = runtime
+            if let Some(saw_runtime_handle_syntax) = saw_runtime_handle_syntax
                 && value.starts_with("RTID(:")
                 && value.parse::<crate::RuntimeHandle>().is_ok()
             {
-                runtime.set(true);
+                saw_runtime_handle_syntax.set(true);
             }
             return Ok(Value::Rtid(id));
         }

@@ -1,4 +1,4 @@
-use super::{decimal, decimal_pair, inner};
+use super::{is_ascii_decimal, rtid_body, split_decimal_pair};
 use crate::Error;
 use std::{fmt, str::FromStr};
 
@@ -71,13 +71,13 @@ impl FromStr for RuntimeHandle {
                 "Expected RTID(:slot.generation) or RTID(:slot.generation@table_id)".into(),
             )
         };
-        let body = inner(text)?.strip_prefix(':').ok_or_else(invalid)?;
+        let body = rtid_body(text)?.strip_prefix(':').ok_or_else(invalid)?;
         let (pair, table_id) = match body.split_once('@') {
-            Some((pair, id)) if decimal(id) => (pair, Some(id.parse()?)),
+            Some((pair, id)) if is_ascii_decimal(id) => (pair, Some(id.parse()?)),
             Some(_) => return Err(invalid()),
             None => (body, None),
         };
-        let (slot, generation) = decimal_pair(pair).ok_or_else(invalid)?;
+        let (slot, generation) = split_decimal_pair(pair).ok_or_else(invalid)?;
         Self::new(slot.parse()?, generation.parse()?, table_id)
     }
 }

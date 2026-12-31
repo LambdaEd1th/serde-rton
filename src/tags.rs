@@ -28,7 +28,7 @@ pub enum RtonTag {
     BooleanFalse = 0x00,
     /// Boolean true.
     BooleanTrue = 0x01,
-    /// Literal `*` string marker.
+    /// Literal `*` key or value in Standard RTON. Does not occupy a string table slot.
     StringAsterisk = 0x02,
 
     I8 = 0x08,

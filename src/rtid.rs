@@ -59,7 +59,7 @@ impl Rtid {
     /// # Ok::<_, serde_rton::Error>(())
     /// ```
     pub fn from_pvz2_str(text: &str) -> Result<Self, Error> {
-        let Some((reference, table)) = inner(text)?.split_once('@') else {
+        let Some((reference, table)) = rtid_body(text)?.split_once('@') else {
             return Ok(Self::Null);
         };
         if reference.is_empty() || table.is_empty() {
@@ -77,20 +77,25 @@ impl Rtid {
         let Some((slot, stamp)) = rest.split_once('.') else {
             return Ok(Self::Null);
         };
-        let id = Self::uid(
-            decimal_prefix(generation)?,
-            decimal_prefix(slot)?,
+        let id = Self::uid_from_text_parts(
+            parse_decimal_prefix(generation)?,
+            parse_decimal_prefix(slot)?,
             stamp,
             table,
         )?;
-        Ok(if id.is_local_zero_uid() {
+        Ok(if id.is_zero_uid_without_table_name() {
             Self::Null
         } else {
             id
         })
     }
 
-    fn uid(generation: u64, slot: u64, stamp: &str, table: &str) -> Result<Self, Error> {
+    fn uid_from_text_parts(
+        generation: u64,
+        slot: u64,
+        stamp: &str,
+        table: &str,
+    ) -> Result<Self, Error> {
         Ok(Self::Uid {
             generation,
             slot,
@@ -99,7 +104,9 @@ impl Rtid {
         })
     }
 
-    pub(crate) fn is_local_zero_uid(&self) -> bool {
+    // An explicit "." in binary still carries a table field. Only subtag
+    // 01 with three zero components is converted to the null payload.
+    pub(crate) fn is_zero_uid_without_table_name(&self) -> bool {
         matches!(
             self,
             Self::Uid {
@@ -126,7 +133,7 @@ impl Rtid {
     }
 }
 
-fn inner(text: &str) -> Result<&str, Error> {
+fn rtid_body(text: &str) -> Result<&str, Error> {
     text.strip_prefix("RTID(")
         .and_then(|s| s.strip_suffix(')'))
         .filter(|s| !s.contains('\n'))
@@ -135,7 +142,7 @@ fn inner(text: &str) -> Result<&str, Error> {
 
 // The client consumes a leading decimal run and ignores the rest of each
 // component. Keep positive values wide so the checked profile can report them.
-fn decimal_prefix(text: &str) -> Result<u64, Error> {
+fn parse_decimal_prefix(text: &str) -> Result<u64, Error> {
     let text = text.trim_ascii_start();
     let rest = text.strip_prefix(['-', '+']).unwrap_or(text);
     let digits = &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()];
@@ -148,13 +155,13 @@ fn decimal_prefix(text: &str) -> Result<u64, Error> {
     Ok(digits.parse()?)
 }
 
-fn decimal(s: &str) -> bool {
+fn is_ascii_decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn decimal_pair(pair: &str) -> Option<(&str, &str)> {
+fn split_decimal_pair(pair: &str) -> Option<(&str, &str)> {
     let (first, second) = pair.split_once('.')?;
-    (decimal(first) && decimal(second)).then_some((first, second))
+    (is_ascii_decimal(first) && is_ascii_decimal(second)).then_some((first, second))
 }
 
 impl fmt::Display for Rtid {
@@ -181,7 +188,7 @@ impl FromStr for Rtid {
     /// Parse an editable file reference. A short token without `@` imports
     /// as null. With `@`, its left half is an alias. Neither denotes a UID.
     fn from_str(text: &str) -> Result<Self, Error> {
-        let body = inner(text)?;
+        let body = rtid_body(text)?;
         if body == "0" {
             return Ok(Self::Null);
         }
@@ -196,11 +203,11 @@ impl FromStr for Rtid {
             return Err(Error::InvalidRtid("Expected alias@table".into()));
         }
         if let Some((pair, stamp)) = reference.rsplit_once('.')
-            && let Some((generation, slot)) = decimal_pair(pair)
+            && let Some((generation, slot)) = split_decimal_pair(pair)
             && !stamp.is_empty()
             && stamp.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Self::uid(generation.parse()?, slot.parse()?, stamp, table);
+            return Self::uid_from_text_parts(generation.parse()?, slot.parse()?, stamp, table);
         }
         Ok(Self::Alias {
             alias: reference.to_owned(),

@@ -433,8 +433,8 @@ fn frame_root_must_match_the_version() {
         FileVersion::from_header(&data).unwrap(),
         FileVersion::Indexed
     );
-    assert_eq!(FileVersion::Indexed.root_offset(0xb8).unwrap(), 9);
-    assert_eq!(FileVersion::Standard.root_offset(0xff).unwrap(), 8);
+    assert_eq!(FileVersion::Indexed.root_members_offset(0xb8).unwrap(), 9);
+    assert_eq!(FileVersion::Standard.root_members_offset(0xff).unwrap(), 8);
     assert!(FileVersion::from_header(&data[..7]).is_err());
     for (version, marker) in [
         (FileVersion::Standard, 0x85),
@@ -443,7 +443,7 @@ fn frame_root_must_match_the_version() {
         (FileVersion::Indexed, 0x90),
         (FileVersion::Indexed, 0xff),
     ] {
-        assert!(version.root_offset(marker).is_err());
+        assert!(version.root_members_offset(marker).is_err());
         let mut frame = data.clone();
         frame[6] = u8::from(version == FileVersion::Indexed);
         frame[8] = marker;
@@ -463,7 +463,8 @@ fn keys_are_checked_before_deserializing_into_a_string_or_typed_map() {
     for (prefix, tag) in [
         (&b"RTON\x01\0\0\0"[..], 0x84),
         (b"RTON\x01\0\0\0", 0x83),
-        (b"RTON\x01\0\0\0", 0x02),
+        (b"RTON\x01\0\0\0", 0x20),
+        (b"RTON\x01\0\x01\0\xb8", 0x02),
         (b"RTON\x01\0\0\0", 0x01),
         (b"RTON\x01\0\0\0", 0xb0),
         (b"RTON\x01\0\0\0\x90\x01k\x85", 0x84),
@@ -486,6 +487,60 @@ fn keys_are_checked_before_deserializing_into_a_string_or_typed_map() {
     for bytes in [to_bytes(&value).unwrap(), to_indexed_bytes(&value).unwrap()] {
         assert_eq!(from_bytes::<Value>(&bytes).unwrap(), value);
     }
+}
+
+#[test]
+fn standard_asterisk_keys_do_not_consume_string_table_slots() {
+    use serde_rton::{FileVersion, Frame};
+    use std::collections::BTreeMap;
+
+    // The key shorthand precedes the first Latin-1 definition. Index 0
+    // still resolves to "k" inside the nested object.
+    let source = b"RTON\x01\0\0\0\x02\x01\x90\x01k\x85\x02\x91\0\xff\xffDONE";
+    let frame = Frame::from_bytes(source).unwrap();
+    assert_eq!(
+        frame.value(),
+        &Value::Object(vec![
+            ("*".into(), Value::Bool(true)),
+            (
+                "k".into(),
+                Value::Object(vec![("*".into(), Value::String("k".into()))])
+            ),
+        ])
+    );
+    assert_eq!(
+        frame
+            .encode_edited(frame.value(), FileVersion::Standard)
+            .unwrap(),
+        source
+    );
+    assert_eq!(
+        from_bytes::<Value>(&frame.to_indexed().unwrap()).unwrap(),
+        *frame.value()
+    );
+
+    let map = from_bytes::<BTreeMap<String, bool>>(b"RTON\x01\0\0\0\x02\x01\xffDONE").unwrap();
+    assert_eq!(map.get("*"), Some(&true));
+}
+
+#[test]
+fn edited_asterisk_keys_keep_their_form_only_while_the_key_matches() {
+    use serde_rton::{FileVersion, Frame};
+
+    let frame = Frame::from_bytes(b"RTON\x01\0\0\0\x02\x02\xffDONE").unwrap();
+    let mut edited = Value::Object(vec![("*".into(), Value::Bool(false))]);
+    assert_eq!(
+        frame.encode_edited(&edited, FileVersion::Standard).unwrap(),
+        b"RTON\x01\0\0\0\x02\x00\xffDONE"
+    );
+    let Value::Object(entries) = &mut edited else {
+        unreachable!()
+    };
+    entries[0].0 = "renamed".into();
+    assert_eq!(
+        frame.encode_edited(&edited, FileVersion::Standard).unwrap(),
+        to_bytes(&edited).unwrap()
+    );
 }
 
 #[test]
@@ -555,6 +610,31 @@ fn indexed_conversion_matches_both_clients_for_all_varint_families() {
             "{plain}"
         );
     }
+}
+
+#[test]
+fn narrow_and_signed_integers_do_not_shift_raw_varint_hints() {
+    // Mixed array checked against both clients. Only the two high-bit 0x24
+    // fields and the high-bit 0x44 field switch from unsigned to signed.
+    let source = standard(&hex(concat!(
+        "86fd0b0a051207002724808080800848014509",
+        "44ffffffffffffffffff0147240128808080800824ffffffff0ffe"
+    )));
+    let expected = object(Value::Array(vec![
+        Value::UInt8(5),
+        Value::UInt16(7),
+        Value::UInt32(0),
+        Value::Int32(i32::MIN),
+        Value::UInt64(1),
+        Value::Int64(-5),
+        Value::Int64(-1),
+        Value::UInt64(0),
+        Value::Int32(1),
+        Value::UInt32(1 << 31),
+        Value::Int32(-1),
+    ]));
+    let actual = serde_rton::transcode_to_indexed(&source).unwrap();
+    assert_eq!(actual, to_indexed_bytes(&expected).unwrap());
 }
 
 #[test]

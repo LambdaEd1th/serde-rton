@@ -332,11 +332,12 @@ above `u32::MAX` with their field paths. The checked converter writes an
 all-zero UID without a table field as null and uses `.` for an empty alias table.
 
 For general editing, `from_bytes` and `transcode_to_indexed` accept spare
-array slots, follow wide character counts and retain 64-bit UID components.
+array slots, count encoded units in wide strings and retain 64-bit UID components.
 `Frame::china_layout_issue` reports a layout problem without rejecting the
 generic read. `china::diagnostic` reports
 width issues and display risks such as embedded NULs. Deserialize text into
-`china::Text` and check `has_runtime_handle` before a short handle loses its spelling.
+`china::Text` and check `has_runtime_handle_syntax` to detect short handles
+even when a token becomes an alias or a null reference.
 
 ## Frame rules
 
@@ -344,9 +345,14 @@ Standard RTON starts with an implicit object immediately after the header.
 Indexed RTON requires `0xB8` there. An explicit `0x85` or `0xB8` at the root
 of a standard frame is rejected. Nested objects retain their own start tags.
 
+`FileVersion::root_members_offset` returns the offset of the first key or
+the root terminator. Standard starts at byte 8 and Indexed at byte 9.
+
 Use string keys at every level. Standard keys use `81`, `82` or `90`–`93`,
-and Indexed keys use `B0`–`B7`. The literal keys `"*"` and `"RTID(0)"`
-are valid strings. Value tags `02`, `83`, `84` and `BA` cannot serve as keys.
+plus `02` for the literal key `"*"`. The shorthand consumes no string table
+slot. `Frame::encode_edited` retains it for unchanged keys when writing
+Standard. Indexed uses `B0`–`B7`, including for `"*"`. A string key such as
+`"RTID(0)"` stays literal. RTID tags `83`, `84` and `BA` cannot serve as keys.
 `Error::InvalidKey` reports the tag and byte offset relative to the frame.
 
 ## Indexed RTON
